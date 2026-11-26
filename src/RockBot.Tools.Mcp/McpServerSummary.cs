@@ -41,6 +41,18 @@ public sealed record McpServerSummary
     /// <summary>Per-tool <see cref="McpSurfaceFingerprint.Tool"/>, keyed by tool name.</summary>
     public Dictionary<string, string> ToolFingerprints { get; init; } = [];
 
+    /// <summary>
+    /// Per-tool <c>readOnlyHint</c> as the MCP SDK reports it, keyed by tool name. A tool is
+    /// present here only when the server declared the hint; absence means unknown, not false.
+    /// </summary>
+    public Dictionary<string, bool> ToolReadOnlyHints { get; init; } = [];
+
+    /// <summary>
+    /// Per-tool <c>destructiveHint</c> as the MCP SDK reports it, keyed by tool name. A tool is
+    /// present here only when the server declared the hint; absence means unknown, not false.
+    /// </summary>
+    public Dictionary<string, bool> ToolDestructiveHints { get; init; } = [];
+
     /// <summary>Server-reported <c>serverInfo.version</c>, or null when the server didn't report one.</summary>
     public string? Version { get; init; }
 
