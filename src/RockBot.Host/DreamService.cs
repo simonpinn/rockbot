@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RockBot.Messaging;
 using RockBot.Tools;
+using RockBot.UserProxy;
 
 namespace RockBot.Host;
 
@@ -58,6 +59,8 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
     private readonly IReadOnlyList<IToolSkillProvider> _toolSkillProviders;
     private readonly IReadOnlyList<IPrunableLog> _prunableLogs;
     private readonly IMemoryDeduplicator? _memoryDeduplicator;
+    private readonly IMessagePublisher? _publisher;
+    private readonly AgentIdentity? _agentIdentity;
 
     // Presence of this file stops consolidation. Resolved once: the audit writes it, and the
     // path must not move underneath a running dream cycle.
@@ -134,7 +137,9 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
         IMemoryDeduplicator? memoryDeduplicator = null,
         IOptions<MemoryAuditOptions>? memoryAuditOptions = null,
         IMcpSkillSurface? mcpSkillSurface = null,
-        IMcpToolDirectory? mcpToolDirectory = null)
+        IMcpToolDirectory? mcpToolDirectory = null,
+        IMessagePublisher? publisher = null,
+        AgentIdentity? agentIdentity = null)
     {
         _memory = memory;
         _skillStore = skillStores.FirstOrDefault();
@@ -176,6 +181,8 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
         _memoryDeduplicator = memoryDeduplicator;
         _mcpSkillSurface = mcpSkillSurface;
         _mcpToolDirectory = mcpToolDirectory;
+        _publisher = publisher;
+        _agentIdentity = agentIdentity;
         _consolidationPausePath = ResolvePath(
             Path.Combine(
                 (memoryAuditOptions?.Value.BasePath ?? MemoryAuditFiles.DefaultBasePath),
@@ -5793,15 +5800,37 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
                         skillName, resource.Filename, since, ct);
                 }
 
+                // ReadOnly (or legacy null-tier, treated the same) validates on the lower bar;
+                // Mutating keeps the existing, higher one (wisp-risk-tiered-promotion Phase 4).
+                var successThreshold = resource.RiskTier == WispRiskTier.ReadOnly
+                    ? _options.ReadOnlyProvisionalSuccessThreshold
+                    : _options.ProvisionalSuccessThreshold;
+
                 var decision = DecideProvisionalAction(
                     resource, wispRecords, checkouts, now,
-                    successThreshold: _options.ProvisionalSuccessThreshold,
+                    successThreshold: successThreshold,
                     failureThreshold: _options.ProvisionalFailureThreshold,
                     staleAfter: _options.ProvisionalStaleAfter);
 
                 switch (decision.Action)
                 {
                     case ProvisionalAction.Promote:
+                        if (resource.RiskTier == WispRiskTier.Mutating)
+                        {
+                            if (resource.AwaitingApproval)
+                                break; // already surfaced, nothing changes until a human acts (Task 8)
+
+                            var awaiting = resource with { AwaitingApproval = true };
+                            if (await _skillStore.UpdateResourceMetadataAsync(skillName, awaiting))
+                            {
+                                _logger.LogInformation(
+                                    "DreamService: '{File}' on '{Skill}' cleared validation but is Mutating-tier — awaiting human approval",
+                                    resource.Filename, skillName);
+                                await PublishApprovalRequestedAsync(skillName, resource, decision.SuccessCount, ct);
+                            }
+                            break;
+                        }
+
                         var promotedEntry = (await RestampPromotedWispAsync(skillName, resource)) with { Provisional = false };
                         if (await _skillStore.UpdateResourceMetadataAsync(skillName, promotedEntry))
                         {
@@ -5877,6 +5906,29 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
 
     internal sealed record ProvisionalValidationOutcome(
         int Promoted, int FlaggedForRepair, int RemovedFallback, int MarkedStale, int Considered);
+
+    /// <summary>
+    /// Best-effort publish of a <see cref="ReflexApprovalRequestedEvent"/> for the Reflex
+    /// Activity panel's "Awaiting approval" section (<c>design/wisp-risk-tiered-promotion.md</c>
+    /// Phase 5) — a bus outage here must never fail the dream cycle, matching the try/catch
+    /// convention <c>ReflexExecutor</c>'s own reflex-fired publish already uses. No-op when
+    /// either dependency wasn't wired (e.g. in tests, or a host that hasn't opted into the
+    /// message bus).
+    /// </summary>
+    private async Task PublishApprovalRequestedAsync(string skillName, SkillResource resource, int successCount, CancellationToken ct)
+    {
+        if (_publisher is null || _agentIdentity is null) return;
+        try
+        {
+            var evt = new ReflexApprovalRequestedEvent(skillName, resource.Filename, resource.Description, successCount, DateTimeOffset.UtcNow);
+            var envelope = evt.ToEnvelope<ReflexApprovalRequestedEvent>(source: _agentIdentity.Name);
+            await _publisher.PublishAsync($"{UserProxyTopics.ReflexApprovalRequested}.{_agentIdentity.Name}", envelope, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to publish reflex approval request for {Skill}/{File}", skillName, resource.Filename);
+        }
+    }
 
     /// <summary>
     /// Records a provisional resource's failure into the failure-cluster store using

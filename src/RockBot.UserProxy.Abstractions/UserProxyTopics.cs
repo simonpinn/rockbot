@@ -43,6 +43,11 @@ public static class UserProxyTopics
     /// </summary>
     public const string ReflexFired = "cognition.reflex.fired";
 
+    /// <summary>A Mutating-tier wisp resource cleared validation and needs human sign-off
+    /// (<see cref="ReflexApprovalRequestedEvent"/>). No owning chat session, same family as
+    /// ReflexFired — see cognitive-tiers.md "Visibility" and design/wisp-risk-tiered-promotion.md.</summary>
+    public const string ReflexApprovalRequested = "cognition.reflex.approval.requested";
+
     /// <summary>Starts a full on-demand dream cycle (<see cref="DreamCycleTriggerRequest"/>).</summary>
     public const string DreamCycleTriggerRequest = "cognition.dream.trigger.request";
     public const string DreamCycleTriggerResponse = "cognition.dream.trigger.response";

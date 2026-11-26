@@ -43,6 +43,12 @@ namespace RockBot.Host;
 /// non-wisp resources and for wisp resources captured before this field existed — every
 /// downstream check treats null the same as Mutating, the safe default.
 /// </param>
+/// <param name="AwaitingApproval">
+/// Set when a Mutating-tier wisp resource has cleared the normal statistical validation bar
+/// but is withheld from going live pending an explicit human decision. Never set for
+/// ReadOnly-tier or legacy (RiskTier == null) resources, which validate the existing
+/// statistical way with no extra gate. See design/wisp-risk-tiered-promotion.md.
+/// </param>
 public sealed record SkillResource(
     string Filename,
     SkillResourceType Type,
@@ -52,4 +58,5 @@ public sealed record SkillResource(
     string? VerifyHint = null,
     string? DefinitionHash = null,
     IReadOnlyDictionary<string, string>? ToolFingerprints = null,
-    RockBot.Tools.WispRiskTier? RiskTier = null);
+    RockBot.Tools.WispRiskTier? RiskTier = null,
+    bool AwaitingApproval = false);
