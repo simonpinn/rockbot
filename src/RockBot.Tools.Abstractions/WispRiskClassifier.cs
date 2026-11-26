@@ -60,6 +60,65 @@ public static class WispRiskClassifier
     }
 
     /// <summary>
+    /// One short, human-readable string per step of <paramref name="definitionJson"/>, for the
+    /// Reflex Activity panel's approval card — so a human approving a Mutating-tier candidate can
+    /// see what each step actually calls. Walks the same <c>steps</c> shape <see cref="Classify"/>
+    /// does: an LLM-mode step is <c>"llm"</c>; a gateway step is <c>"{gateway}:{server}/{tool}"</c>
+    /// (or <c>"{gateway}:{tool}"</c> without a server); anything unrecognisable is
+    /// <c>"unknown"</c>. Returns an empty list when the JSON is missing, unparseable, or has no
+    /// <c>steps</c> array.
+    /// </summary>
+    public static IReadOnlyList<string> SummarizeSteps(string? definitionJson)
+    {
+        if (string.IsNullOrWhiteSpace(definitionJson))
+            return [];
+
+        try
+        {
+            using var doc = JsonDocument.Parse(definitionJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("steps", out var steps)
+                || steps.ValueKind != JsonValueKind.Array)
+                return [];
+
+            var summaries = new List<string>();
+            foreach (var step in steps.EnumerateArray())
+                summaries.Add(SummarizeStep(step));
+            return summaries;
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    private static string SummarizeStep(JsonElement step)
+    {
+        if (step.ValueKind != JsonValueKind.Object)
+            return "unknown";
+
+        if (GetString(step, "mode") is { } mode
+            && string.Equals(mode, "llm", StringComparison.OrdinalIgnoreCase))
+            return "llm";
+
+        var gateway = GetString(step, "gateway");
+        var tool = GetString(step, "tool");
+        if (gateway is null || tool is null)
+            return "unknown";
+
+        var server = GetString(step, "server");
+        return server is null ? $"{gateway}:{tool}" : $"{gateway}:{server}/{tool}";
+    }
+
+    private static string? GetString(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value)
+        && value.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(value.GetString())
+            ? value.GetString()
+            : null;
+
+    /// <summary>
     /// Whether <paramref name="step"/> is, beyond doubt, a direct call to a confirmed read-only,
     /// non-destructive MCP tool. Anything short of that — wrong shape, wrong mode, wrong gateway,
     /// no directory, no resolution, no confirmed-safe hints — is not safe.

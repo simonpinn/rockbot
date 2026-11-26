@@ -11,6 +11,32 @@ namespace RockBot.Tools.Tests;
 public class WispRiskClassifierTests
 {
     [TestMethod]
+    public void SummarizeSteps_OneShortStringPerStep()
+    {
+        var json = """
+            {"steps":[
+              {"id":"a","gateway":"mcp","server":"calendar-mcp","tool":"get_events"},
+              {"id":"b","mode":"llm","prompt":"pick"},
+              {"id":"c","gateway":"mcp","tool":"calendar-mcp__delete_event"},
+              {"id":"d","gateway":"mcp"},
+              42
+            ]}
+            """;
+
+        CollectionAssert.AreEqual(
+            new[] { "mcp:calendar-mcp/get_events", "llm", "mcp:calendar-mcp__delete_event", "unknown", "unknown" },
+            WispRiskClassifier.SummarizeSteps(json).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow("")]
+    [DataRow("not json")]
+    [DataRow("""{"description":"no steps"}""")]
+    public void SummarizeSteps_NoParseableSteps_ReturnsEmpty(string? json) =>
+        Assert.AreEqual(0, WispRiskClassifier.SummarizeSteps(json).Count);
+
+    [TestMethod]
     public void Classify_AllStepsReadOnlyMcp_ReturnsReadOnly()
     {
         var directory = DirectoryWith(("trello", "list_cards", readOnly: true, destructive: false));

@@ -36,6 +36,17 @@ internal sealed class ReflexApprovalDecisionHandler(
             return;
         }
 
+        // A stale card can outlive the state it was raised for: the body may have been replaced
+        // (repair loop) or the candidate resolved elsewhere. Acting anyway would put an
+        // unvalidated body live, or delete a live reflex — so only act while still pending.
+        if (!resource.AwaitingApproval)
+        {
+            logger.LogInformation(
+                "Reflex approval decision for {Skill}/{File} but it's no longer AwaitingApproval — already resolved or superseded?",
+                message.SkillName, message.Filename);
+            return;
+        }
+
         if (message.Approved)
         {
             var approved = resource with { Provisional = false, AwaitingApproval = false, PromotedBy = "human-approval" };

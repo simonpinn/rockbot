@@ -80,7 +80,22 @@
                         <tr>
                             <td><code>@evt.SkillName</code></td>
                             <td><code>@evt.Filename</code></td>
-                            <td>@evt.Description</td>
+                            <td>
+                                @evt.Description
+                                @if (evt.StepSummaries is { Count: > 0 } steps)
+                                {
+                                    <ol class="small text-muted mb-0 mt-1">
+                                        @foreach (var step in steps)
+                                        {
+                                            <li><code>@step</code></li>
+                                        }
+                                    </ol>
+                                }
+                                else
+                                {
+                                    <div class="small text-muted mt-1">Steps unavailable.</div>
+                                }
+                            </td>
                             <td>@evt.SuccessCount</td>
                             <td class="text-end">
                                 <button class="btn btn-sm btn-success" @onclick="() => ApproveAsync(evt)">Approve</button>

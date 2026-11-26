@@ -5800,9 +5800,22 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
                         skillName, resource.Filename, since, ct);
                 }
 
-                // ReadOnly (or legacy null-tier, treated the same) validates on the lower bar;
-                // Mutating keeps the existing, higher one (wisp-risk-tiered-promotion Phase 4).
-                var successThreshold = resource.RiskTier == WispRiskTier.ReadOnly
+                // Never trust the stored RiskTier stamp for a wisp: some paths (repair attach,
+                // subagent promote, legacy entries) may have left it null or stale relative to
+                // the body actually on disk. Reclassify from the current body and gate on that
+                // (wisp-risk-tiered-promotion). Non-wisp resources aren't reflexes and keep the
+                // existing tier-less behaviour.
+                string? wispBody = null;
+                var effectiveTier = resource.RiskTier;
+                if (resource.Type == SkillResourceType.Wisp)
+                {
+                    wispBody = await _skillStore.GetResourceAsync(skillName, resource.Filename);
+                    effectiveTier = WispRiskClassifier.Classify(wispBody, _mcpToolDirectory);
+                }
+
+                // ReadOnly validates on the lower bar; Mutating (and tier-less non-wisp resources)
+                // keep the existing, higher one (wisp-risk-tiered-promotion Phase 4).
+                var successThreshold = effectiveTier == WispRiskTier.ReadOnly
                     ? _options.ReadOnlyProvisionalSuccessThreshold
                     : _options.ProvisionalSuccessThreshold;
 
@@ -5815,23 +5828,36 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
                 switch (decision.Action)
                 {
                     case ProvisionalAction.Promote:
-                        if (resource.RiskTier == WispRiskTier.Mutating)
+                        if (effectiveTier == WispRiskTier.Mutating)
                         {
+                            // Known gap: the request is broadcast only on this transition, so a
+                            // lost broadcast (e.g. Blazor restart) leaves the candidate pending
+                            // with no UI card until a follow-up adds recovery.
                             if (resource.AwaitingApproval)
                                 break; // already surfaced, nothing changes until a human acts (Task 8)
 
-                            var awaiting = resource with { AwaitingApproval = true };
+                            // Re-stamp fingerprints before parking it, as the ReadOnly branch does,
+                            // so the drift pass doesn't bounce a pending candidate back every cycle.
+                            var awaiting = (await RestampPromotedWispAsync(skillName, resource)) with
+                            {
+                                AwaitingApproval = true,
+                                RiskTier = effectiveTier,
+                            };
                             if (await _skillStore.UpdateResourceMetadataAsync(skillName, awaiting))
                             {
                                 _logger.LogInformation(
                                     "DreamService: '{File}' on '{Skill}' cleared validation but is Mutating-tier — awaiting human approval",
                                     resource.Filename, skillName);
-                                await PublishApprovalRequestedAsync(skillName, resource, decision.SuccessCount, ct);
+                                await PublishApprovalRequestedAsync(skillName, awaiting, wispBody, decision.SuccessCount, ct);
                             }
                             break;
                         }
 
-                        var promotedEntry = (await RestampPromotedWispAsync(skillName, resource)) with { Provisional = false };
+                        var promotedEntry = (await RestampPromotedWispAsync(skillName, resource)) with
+                        {
+                            Provisional = false,
+                            RiskTier = effectiveTier,
+                        };
                         if (await _skillStore.UpdateResourceMetadataAsync(skillName, promotedEntry))
                         {
                             promoted++;
@@ -5915,12 +5941,15 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
     /// either dependency wasn't wired (e.g. in tests, or a host that hasn't opted into the
     /// message bus).
     /// </summary>
-    private async Task PublishApprovalRequestedAsync(string skillName, SkillResource resource, int successCount, CancellationToken ct)
+    private async Task PublishApprovalRequestedAsync(
+        string skillName, SkillResource resource, string? definitionBody, int successCount, CancellationToken ct)
     {
         if (_publisher is null || _agentIdentity is null) return;
         try
         {
-            var evt = new ReflexApprovalRequestedEvent(skillName, resource.Filename, resource.Description, successCount, DateTimeOffset.UtcNow);
+            var evt = new ReflexApprovalRequestedEvent(
+                skillName, resource.Filename, resource.Description, successCount, DateTimeOffset.UtcNow,
+                StepSummaries: WispRiskClassifier.SummarizeSteps(definitionBody));
             var envelope = evt.ToEnvelope<ReflexApprovalRequestedEvent>(source: _agentIdentity.Name);
             await _publisher.PublishAsync($"{UserProxyTopics.ReflexApprovalRequested}.{_agentIdentity.Name}", envelope, ct);
         }

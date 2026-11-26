@@ -531,6 +531,25 @@ public class SkillToolsTests
         Assert.AreEqual("fp-events", entry.ToolFingerprints!["calendar-mcp/get_events"]);
     }
 
+    [TestMethod]
+    public async Task PromoteSkillAsset_Wisp_StampsRiskTierFromTheBody()
+    {
+        // A subagent-promoted wisp must carry its risk tier, so a Mutating one is held for human
+        // approval by the validation pass rather than validating purely statistically.
+        var store = new StubSkillStore();
+        store.Add(new Skill("calendar/scan", "Scan", "# Scan", DateTimeOffset.UtcNow));
+        var tools = new SkillTools(store, new StubChatClient(), NullLogger<SkillTools>.Instance,
+            enablePromote: true, mcpToolDirectory: new OneToolDirectory());
+
+        await tools.PromoteSkillAsset("calendar/scan", "pick.json", SkillResourceType.Wisp, "Pick",
+            """{"description":"x","steps":[{"id":"p","mode":"llm","prompt":"pick one"}]}""");
+        await tools.PromoteSkillAsset("calendar/scan", "b.py", SkillResourceType.Python, "Script", "print('b')");
+
+        var manifest = (await store.GetAsync("calendar/scan"))!.Manifest!;
+        Assert.AreEqual(RockBot.Tools.WispRiskTier.Mutating, manifest.Single(r => r.Filename == "pick.json").RiskTier);
+        Assert.IsNull(manifest.Single(r => r.Filename == "b.py").RiskTier, "non-wisp resources aren't tiered");
+    }
+
     private sealed class OneToolDirectory : RockBot.Tools.IMcpToolDirectory
     {
         public RockBot.Tools.IToolExecutor WrapperExecutor => throw new NotSupportedException();

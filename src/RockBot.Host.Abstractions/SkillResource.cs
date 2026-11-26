@@ -45,9 +45,9 @@ namespace RockBot.Host;
 /// </param>
 /// <param name="AwaitingApproval">
 /// Set when a Mutating-tier wisp resource has cleared the normal statistical validation bar
-/// but is withheld from going live pending an explicit human decision. Never set for
-/// ReadOnly-tier or legacy (RiskTier == null) resources, which validate the existing
-/// statistical way with no extra gate. See design/wisp-risk-tiered-promotion.md.
+/// but is withheld from going live pending an explicit human decision. The validation pass
+/// decides the tier by reclassifying the wisp's current body, so a null or stale
+/// <c>RiskTier</c> stamp can't bypass this gate. See design/wisp-risk-tiered-promotion.md.
 /// </param>
 /// <param name="PromotedBy">
 /// How this resource earned trust outside the normal statistical count, or null when it

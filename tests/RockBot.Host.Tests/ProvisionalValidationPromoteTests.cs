@@ -10,8 +10,9 @@ namespace RockBot.Host.Tests;
 
 /// <summary>
 /// The tier-aware branch of <c>RunProvisionalValidationPassAsync</c>'s <c>Promote</c> case
-/// (wisp-risk-tiered-promotion): a ReadOnly-tier (or legacy null-tier) resource still flips
-/// straight to live, but a Mutating-tier resource is withheld behind
+/// (wisp-risk-tiered-promotion): the gate reclassifies each wisp from its current body (never
+/// trusting a stored, possibly null or stale, <see cref="SkillResource.RiskTier"/>). A ReadOnly
+/// body still flips straight to live, but a Mutating one is withheld behind
 /// <see cref="SkillResource.AwaitingApproval"/> and a one-time broadcast instead.
 ///
 /// <c>RunProvisionalValidationPassAsync</c> is a private instance method with no static seam
@@ -36,6 +37,14 @@ public class ProvisionalValidationPromoteTests
     private const string Filename = "fanout.json";
     private const string Hash = "h-abc";
 
+    // A single confirmed read-only MCP step — classifies ReadOnly against StubDirectory.
+    private const string ReadOnlyBody =
+        """{"description":"scan","steps":[{"id":"a","gateway":"mcp","server":"calendar-mcp","tool":"get_events"}]}""";
+
+    // A read, an LLM step, and a destructive MCP call — classifies Mutating.
+    private const string MutatingBody =
+        """{"description":"scan","steps":[{"id":"a","gateway":"mcp","server":"calendar-mcp","tool":"get_events"},{"id":"b","mode":"llm","prompt":"pick"},{"id":"c","gateway":"mcp","server":"calendar-mcp","tool":"delete_event"}]}""";
+
     private static SkillResource ProvisionalResource(WispRiskTier? tier, bool awaitingApproval = false) =>
         new(Filename, SkillResourceType.Wisp, "Per-account fan-out",
             Provisional: true,
@@ -44,18 +53,18 @@ public class ProvisionalValidationPromoteTests
             RiskTier: tier,
             AwaitingApproval: awaitingApproval);
 
-    private static List<WispExecutionRecord> ThreeDistinctSessionSuccesses() =>
+    private static List<WispExecutionRecord> ThreeDistinctSessionSuccesses(string hash = Hash) =>
     [
-        SuccessRecord("s1", Now.AddHours(-3)),
-        SuccessRecord("s2", Now.AddHours(-2)),
-        SuccessRecord("s3", Now.AddHours(-1)),
+        SuccessRecord("s1", Now.AddHours(-3), hash),
+        SuccessRecord("s2", Now.AddHours(-2), hash),
+        SuccessRecord("s3", Now.AddHours(-1), hash),
     ];
 
-    private static WispExecutionRecord SuccessRecord(string sessionId, DateTimeOffset at) => new()
+    private static WispExecutionRecord SuccessRecord(string sessionId, DateTimeOffset at, string hash = Hash) => new()
     {
         WispId = Guid.NewGuid().ToString("N")[..8],
         Description = "x",
-        DefinitionHash = Hash,
+        DefinitionHash = hash,
         Succeeded = true,
         StepCount = 1,
         StepsCompleted = 1,
@@ -64,11 +73,26 @@ public class ProvisionalValidationPromoteTests
         SessionId = sessionId,
     };
 
+    private static StubDirectory NewDirectory(string deleteFingerprint = "fp-delete") => new(
+        new McpToolEntry("calendar-mcp", "get_events", Wrapper: null, Fingerprint: "fp-get",
+            ReadOnlyHint: true, DestructiveHint: false),
+        new McpToolEntry("calendar-mcp", "delete_event", Wrapper: null, Fingerprint: deleteFingerprint,
+            ReadOnlyHint: false, DestructiveHint: true));
+
+    private static FakeSkillStoreForPromoteTests SeedStore(SkillResource resource, string body)
+    {
+        var skillStore = new FakeSkillStoreForPromoteTests();
+        skillStore.Seed(new Skill(SkillName, "Scan", "# Scan", Now.AddDays(-5), Manifest: [resource]));
+        skillStore.Bodies[resource.Filename] = body;
+        return skillStore;
+    }
+
     private static DreamService CreateService(
-        FakeSkillStoreForPromoteTests skillStore,
+        ISkillStore skillStore,
         IWispExecutionLog wispLog,
         IMessagePublisher? publisher = null,
-        AgentIdentity? agentIdentity = null) =>
+        AgentIdentity? agentIdentity = null,
+        IMcpToolDirectory? mcpToolDirectory = null) =>
         new(
             new EmptyLongTermMemory(),
             [skillStore],
@@ -84,20 +108,18 @@ public class ProvisionalValidationPromoteTests
             Options.Create(new AgentProfileOptions()),
             NullLogger<DreamService>.Instance,
             wispExecutionLog: wispLog,
+            mcpToolDirectory: mcpToolDirectory,
             publisher: publisher,
             agentIdentity: agentIdentity);
 
     [TestMethod]
     public async Task Promote_ReadOnlyTier_FlipsProvisionalFalse_NoBroadcast()
     {
-        var skillStore = new FakeSkillStoreForPromoteTests();
-        skillStore.Seed(new Skill(
-            SkillName, "Scan", "# Scan", Now.AddDays(-5),
-            Manifest: [ProvisionalResource(WispRiskTier.ReadOnly)]));
+        var skillStore = SeedStore(ProvisionalResource(WispRiskTier.ReadOnly), ReadOnlyBody);
         var publisher = new RecordingPublisher();
 
         var service = CreateService(
-            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent);
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent, NewDirectory());
 
         await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
 
@@ -110,14 +132,11 @@ public class ProvisionalValidationPromoteTests
     [TestMethod]
     public async Task Promote_MutatingTier_SetsAwaitingApprovalTrue_PublishesOnce()
     {
-        var skillStore = new FakeSkillStoreForPromoteTests();
-        skillStore.Seed(new Skill(
-            SkillName, "Scan", "# Scan", Now.AddDays(-5),
-            Manifest: [ProvisionalResource(WispRiskTier.Mutating)]));
+        var skillStore = SeedStore(ProvisionalResource(WispRiskTier.Mutating), MutatingBody);
         var publisher = new RecordingPublisher();
 
         var service = CreateService(
-            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent);
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent, NewDirectory());
 
         await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
 
@@ -133,19 +152,65 @@ public class ProvisionalValidationPromoteTests
     }
 
     [TestMethod]
+    public async Task Promote_MutatingTier_ApprovalRequestCarriesOneSummaryPerStep()
+    {
+        // The human approving the candidate must be able to see what each step actually calls
+        // (final-review I4) — built from the body on disk, one short string per step.
+        var skillStore = SeedStore(ProvisionalResource(WispRiskTier.Mutating), MutatingBody);
+        var publisher = new RecordingPublisher();
+
+        var service = CreateService(
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent, NewDirectory());
+
+        await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
+
+        var (_, evt) = publisher.Published.Single();
+        Assert.IsNotNull(evt.StepSummaries);
+        CollectionAssert.AreEqual(
+            new[] { "mcp:calendar-mcp/get_events", "llm", "mcp:calendar-mcp/delete_event" },
+            evt.StepSummaries.ToArray());
+    }
+
+    [TestMethod]
+    public async Task Promote_MutatingTier_RestampsFingerprintsBeforeAwaitingApproval()
+    {
+        // A pending candidate must carry the fingerprints of the tools it was just validated
+        // against (and lose any [tool changed: …] tag), or the next drift pass keeps bouncing it
+        // back to provisional every cycle (final-review I2) — mirrors the ReadOnly branch.
+        var stale = ProvisionalResource(WispRiskTier.Mutating) with
+        {
+            Description = "[tool changed: calendar-mcp/delete_event] Per-account fan-out",
+            ToolFingerprints = new Dictionary<string, string>
+            {
+                ["calendar-mcp/get_events"] = "fp-get",
+                ["calendar-mcp/delete_event"] = "fp-old",
+            },
+        };
+        var skillStore = SeedStore(stale, MutatingBody);
+
+        var service = CreateService(
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), new RecordingPublisher(), Agent,
+            NewDirectory(deleteFingerprint: "fp-new"));
+
+        await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
+
+        var entry = (await skillStore.GetAsync(SkillName))!.Manifest!.Single();
+        Assert.IsTrue(entry.AwaitingApproval);
+        Assert.AreEqual("fp-new", entry.ToolFingerprints!["calendar-mcp/delete_event"]);
+        Assert.AreEqual("Per-account fan-out", entry.Description);
+    }
+
+    [TestMethod]
     public async Task Promote_MutatingTierAlreadyAwaitingApproval_DoesNotRePublish()
     {
         // Simulates two 12-hour dream cycles against the same still-unapproved candidate: the
         // first cycle performs the false -> true transition and publishes once; the second cycle
         // (the human still hasn't acted) must be a complete no-op for this resource — this is the
         // transition guard, the single most important behavior in this task.
-        var skillStore = new FakeSkillStoreForPromoteTests();
-        skillStore.Seed(new Skill(
-            SkillName, "Scan", "# Scan", Now.AddDays(-5),
-            Manifest: [ProvisionalResource(WispRiskTier.Mutating)]));
+        var skillStore = SeedStore(ProvisionalResource(WispRiskTier.Mutating), MutatingBody);
         var publisher = new RecordingPublisher();
         var service = CreateService(
-            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent);
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent, NewDirectory());
         var trigger = (IDreamCycleTrigger)service;
 
         await trigger.TriggerWispAnalysisAsync();
@@ -161,25 +226,114 @@ public class ProvisionalValidationPromoteTests
     }
 
     [TestMethod]
-    public async Task Promote_NullRiskTier_BehavesLikeReadOnly()
+    public async Task Promote_NullRiskTier_ReadOnlyBody_ValidatesLive()
     {
-        // A pre-existing resource captured before RiskTier existed (legacy, null) must validate
-        // exactly as ReadOnly does, never routed into AwaitingApproval.
-        var skillStore = new FakeSkillStoreForPromoteTests();
-        skillStore.Seed(new Skill(
-            SkillName, "Scan", "# Scan", Now.AddDays(-5),
-            Manifest: [ProvisionalResource(tier: null)]));
+        // A legacy (null-tier) resource is reclassified from its body: a genuinely read-only body
+        // still validates the ordinary way, with no approval gate.
+        var skillStore = SeedStore(ProvisionalResource(tier: null), ReadOnlyBody);
         var publisher = new RecordingPublisher();
 
         var service = CreateService(
-            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent);
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent, NewDirectory());
 
         await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
 
         var entry = (await skillStore.GetAsync(SkillName))!.Manifest!.Single();
-        Assert.IsFalse(entry.Provisional, "legacy null RiskTier must validate exactly like ReadOnly");
+        Assert.IsFalse(entry.Provisional);
         Assert.IsFalse(entry.AwaitingApproval);
+        Assert.AreEqual(WispRiskTier.ReadOnly, entry.RiskTier, "the fresh classification is stamped on promotion");
         Assert.AreEqual(0, publisher.Published.Count);
+    }
+
+    [TestMethod]
+    public async Task Promote_NullRiskTier_MutatingBody_HeldForApproval()
+    {
+        // The gate must never trust a missing stamp (final-review C1): a null-tier resource whose
+        // body is actually mutating is held for a human, not promoted live.
+        var skillStore = SeedStore(ProvisionalResource(tier: null), MutatingBody);
+        var publisher = new RecordingPublisher();
+
+        var service = CreateService(
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent, NewDirectory());
+
+        await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
+
+        var entry = (await skillStore.GetAsync(SkillName))!.Manifest!.Single();
+        Assert.IsTrue(entry.Provisional);
+        Assert.IsTrue(entry.AwaitingApproval);
+        Assert.AreEqual(WispRiskTier.Mutating, entry.RiskTier);
+        Assert.AreEqual(1, publisher.Published.Count);
+    }
+
+    [TestMethod]
+    public async Task Promote_StaleReadOnlyStamp_MutatingBody_HeldForApproval()
+    {
+        // Nor a stale stamp: the body on disk is what goes live, so it is what gets classified.
+        var skillStore = SeedStore(ProvisionalResource(WispRiskTier.ReadOnly), MutatingBody);
+        var publisher = new RecordingPublisher();
+
+        var service = CreateService(
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent, NewDirectory());
+
+        await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
+
+        var entry = (await skillStore.GetAsync(SkillName))!.Manifest!.Single();
+        Assert.IsTrue(entry.Provisional);
+        Assert.IsTrue(entry.AwaitingApproval);
+        Assert.AreEqual(1, publisher.Published.Count);
+    }
+
+    [TestMethod]
+    public async Task RepairAttach_OfMutatingBody_OverPendingCandidate_IsHeldForApprovalAgain()
+    {
+        // End-to-end for final-review C1: a Mutating candidate already AwaitingApproval gets its
+        // body rewritten by the repair loop's attach op. The rewritten body must not validate
+        // purely statistically — after clearing the bar it is held (and re-broadcast) for a human.
+        var skillStore = new InMemorySkillResourceStore();
+        await skillStore.SaveAsync(new Skill(SkillName, "Scan", "# Scan", Now.AddDays(-5)));
+        await skillStore.AttachResourceAsync(
+            SkillName,
+            new SkillResourceInput(Filename, SkillResourceType.Wisp, "Per-account fan-out", MutatingBody, Provisional: true),
+            ProvisionalResource(WispRiskTier.Mutating, awaitingApproval: true));
+
+        var directory = NewDirectory();
+        var applier = new SkillResourceApplier(skillStore, NullLogger<SkillResourceApplier>.Instance, directory);
+        var change = System.Text.Json.JsonSerializer.SerializeToElement(new
+        {
+            skill = SkillName,
+            filename = Filename,
+            op = "attach",
+            type = "Wisp",
+            description = "Per-account fan-out (repaired)",
+            content = MutatingBody.Replace("\"pick\"", "\"pick the right one\""),
+        });
+        await applier.ApplyAsync(new RepairTicket(
+            Id: "t-1",
+            PatternKey: "p|q|r",
+            Target: RepairTarget.SkillResource,
+            Change: change,
+            Verify: new VerifyShape("svr", "tool", System.Text.Json.JsonDocument.Parse("{}").RootElement,
+                new VerifyExpectation(VerifyExpectationKind.Success)),
+            Attempts: [],
+            Status: RepairStatus.Open,
+            CreatedAt: DateTimeOffset.UtcNow,
+            UpdatedAt: DateTimeOffset.UtcNow), CancellationToken.None);
+
+        var attached = (await skillStore.GetAsync(SkillName))!.Manifest!.Single();
+        Assert.AreEqual(WispRiskTier.Mutating, attached.RiskTier, "the repair attach stamps the rewritten body's tier");
+        Assert.IsFalse(attached.AwaitingApproval, "a rewritten body is a new candidate, not the one already pending");
+
+        var publisher = new RecordingPublisher();
+        var service = CreateService(
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses(attached.DefinitionHash!)),
+            publisher, Agent, directory);
+
+        await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
+
+        var entry = (await skillStore.GetAsync(SkillName))!.Manifest!.Single();
+        Assert.IsTrue(entry.Provisional, "a repaired Mutating body must never go live on the statistical bar alone");
+        Assert.IsTrue(entry.AwaitingApproval);
+        Assert.AreEqual(1, publisher.Published.Count, "the new body gets its own approval request");
     }
 
     // ── Fakes (local equivalents — RockBot.Host.Tests fakes are internal and can't be shared
@@ -190,7 +344,13 @@ public class ProvisionalValidationPromoteTests
     {
         private readonly Dictionary<string, Skill> _skills = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>Resource bodies by filename (the tests use a single skill).</summary>
+        public Dictionary<string, string> Bodies { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public void Seed(Skill skill) => _skills[skill.Name] = skill;
+
+        public Task<string?> GetResourceAsync(string skillName, string filename) =>
+            Task.FromResult(Bodies.TryGetValue(filename, out var body) ? body : null);
 
         public Task SaveAsync(Skill skill)
         {
@@ -228,6 +388,19 @@ public class ProvisionalValidationPromoteTests
             _skills[skillName] = skill with { Manifest = manifest };
             return Task.FromResult(true);
         }
+    }
+
+    private sealed class StubDirectory(params McpToolEntry[] entries) : IMcpToolDirectory
+    {
+        public IToolExecutor WrapperExecutor => throw new NotSupportedException();
+
+        public McpToolEntry? Resolve(string? serverName, string tool) =>
+            entries.FirstOrDefault(e => e.ServerName == serverName && e.ToolName == tool);
+
+        public IReadOnlyList<McpToolEntry> ForServer(string serverName) =>
+            entries.Where(e => e.ServerName == serverName).ToList();
+
+        public bool IsServerIndexed(string serverName) => entries.Any(e => e.ServerName == serverName);
     }
 
     private sealed class StubWispExecutionLog(IReadOnlyList<WispExecutionRecord> records) : IWispExecutionLog
