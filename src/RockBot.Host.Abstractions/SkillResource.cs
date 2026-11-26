@@ -37,6 +37,12 @@ namespace RockBot.Host;
 /// with the live tools and sends the wisp back to provisional when one moved. Null for other
 /// resource types, for wisps captured before this field existed, and when no tool resolved.
 /// </param>
+/// <param name="RiskTier">
+/// For Wisp resources: whether every step resolves to a confirmed read-only, non-destructive
+/// MCP tool (<see cref="RockBot.Tools.WispRiskClassifier"/>), computed once at capture time. Null for
+/// non-wisp resources and for wisp resources captured before this field existed — every
+/// downstream check treats null the same as Mutating, the safe default.
+/// </param>
 public sealed record SkillResource(
     string Filename,
     SkillResourceType Type,
@@ -45,4 +51,5 @@ public sealed record SkillResource(
     DateTimeOffset? CreatedAt = null,
     string? VerifyHint = null,
     string? DefinitionHash = null,
-    IReadOnlyDictionary<string, string>? ToolFingerprints = null);
+    IReadOnlyDictionary<string, string>? ToolFingerprints = null,
+    RockBot.Tools.WispRiskTier? RiskTier = null);
