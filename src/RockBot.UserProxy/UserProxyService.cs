@@ -430,6 +430,21 @@ public sealed class UserProxyService(
     }
 
     /// <summary>
+    /// Publishes a human's decision on a pending reflex approval (<see cref="ReflexApprovalDecision"/>).
+    /// Fire-and-forget; not session-correlated.
+    /// </summary>
+    public async Task SendReflexApprovalDecisionAsync(
+        ReflexApprovalDecision decision,
+        CancellationToken cancellationToken = default)
+    {
+        var envelope = decision.ToEnvelope<ReflexApprovalDecision>(source: options.ProxyId);
+        await publisher.PublishAsync($"{UserProxyTopics.ReflexApprovalDecision}.{options.AgentName}", envelope, cancellationToken);
+
+        logger.LogInformation("Published reflex approval decision for {Skill}/{File}: approved={Approved}",
+            decision.SkillName, decision.Filename, decision.Approved);
+    }
+
+    /// <summary>
     /// Sends a user message without waiting for a reply.
     /// </summary>
     public async Task SendFireAndForgetAsync(

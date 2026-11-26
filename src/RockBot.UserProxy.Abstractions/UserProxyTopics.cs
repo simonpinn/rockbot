@@ -48,6 +48,12 @@ public static class UserProxyTopics
     /// ReflexFired — see cognitive-tiers.md "Visibility" and design/wisp-risk-tiered-promotion.md.</summary>
     public const string ReflexApprovalRequested = "cognition.reflex.approval.requested";
 
+    /// <summary>A human's decision on a pending reflex approval, published from the Blazor UI's
+    /// own outbound path — never from any agent-internal code. Deliberately not session-correlated,
+    /// unlike UserFeedback/McpAnswer: the Reflex Activity panel isn't scoped to one chat turn. See
+    /// design/wisp-risk-tiered-promotion.md.</summary>
+    public const string ReflexApprovalDecision = "user.reflex.approval.decision";
+
     /// <summary>Starts a full on-demand dream cycle (<see cref="DreamCycleTriggerRequest"/>).</summary>
     public const string DreamCycleTriggerRequest = "cognition.dream.trigger.request";
     public const string DreamCycleTriggerResponse = "cognition.dream.trigger.response";
