@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using RockBot.Tools;
 
 namespace RockBot.Host.Tests;
 
@@ -12,13 +13,37 @@ namespace RockBot.Host.Tests;
 [TestClass]
 public class DreamServiceWispSuccessTests
 {
+    // Mirrors DreamServiceWispAnalysisTriggerTests' DirectoryWith/StubDirectory (and
+    // SpawnWispsExecutorTests'/WispRiskClassifierTests' own equivalents) — can't be shared
+    // across test classes/projects since all are internal, so a local equivalent lives here too.
+    private static IMcpToolDirectory DirectoryWith(
+        params (string server, string tool, bool readOnly, bool destructive)[] tools)
+    {
+        var entries = new Dictionary<(string?, string), McpToolEntry>();
+        foreach (var (server, tool, readOnly, destructive) in tools)
+            entries[(server, tool)] = new McpToolEntry(server, tool, null, null, readOnly, destructive);
+        return new StubDirectory(entries);
+    }
+
+    private sealed class StubDirectory(Dictionary<(string?, string), McpToolEntry> entries) : IMcpToolDirectory
+    {
+        public IToolExecutor WrapperExecutor => throw new NotSupportedException();
+        public McpToolEntry? Resolve(string? serverName, string tool) => entries.GetValueOrDefault((serverName, tool));
+        public IReadOnlyList<McpToolEntry> ForServer(string serverName) => [];
+        public bool IsServerIndexed(string serverName) => false;
+    }
+
     [TestMethod]
     public async Task ApplyPromotions_AttachesNonProvisionalResourceToTargetSkill()
     {
         var store = new InMemorySkillStoreForSuccessTests();
         await store.SaveAsync(new Skill("calendar/scan", "Scan", "# Scan", DateTimeOffset.UtcNow));
 
-        var body = """{"description":"x","steps":[]}""";
+        // A genuinely read-only single-step wisp — zero-step/empty bodies now classify
+        // Mutating (WispRiskClassifier's own rule), so this fixture must give the
+        // classifier something to confirm safe (wisp-risk-tiered-promotion).
+        var body = """{"description":"x","steps":[{"id":"s1","mode":"Direct","gateway":"Mcp","server":"calendar-mcp","tool":"list_events","params":{}}]}""";
+        var directory = DirectoryWith(("calendar-mcp", "list_events", readOnly: true, destructive: false));
         var candidate = new DreamService.WispSuccessCandidate(
             DefinitionHash: "h-abc",
             Frequency: 4,
@@ -38,7 +63,7 @@ public class DreamServiceWispSuccessTests
 
         var attached = await DreamService.ApplyWispSuccessPromotionsAsync(
             store, [candidate], new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "calendar/scan" },
-            [promotion], NullLogger.Instance, CancellationToken.None);
+            [promotion], NullLogger.Instance, CancellationToken.None, mcpToolDirectory: directory);
 
         Assert.AreEqual(1, attached);
 
@@ -46,13 +71,51 @@ public class DreamServiceWispSuccessTests
         var entry = saved!.Manifest!.Single();
         Assert.AreEqual("fanout.json", entry.Filename);
         Assert.AreEqual(SkillResourceType.Wisp, entry.Type);
-        Assert.IsFalse(entry.Provisional, "Dream-pass promotions land non-provisional");
+        Assert.IsFalse(entry.Provisional, "Dream-pass promotions of a confirmed ReadOnly shape land non-provisional");
+        Assert.AreEqual(WispRiskTier.ReadOnly, entry.RiskTier);
         Assert.AreEqual("h-abc", entry.DefinitionHash);
         Assert.IsNotNull(entry.CreatedAt);
 
         // Body persisted verbatim from candidate
         var written = await store.GetResourceAsync("calendar/scan", "fanout.json");
         Assert.AreEqual(body, written);
+    }
+
+    [TestMethod]
+    public async Task ApplyPromotions_MutatingCandidate_AttachesProvisionalNotLive()
+    {
+        var store = new InMemorySkillStoreForSuccessTests();
+        await store.SaveAsync(new Skill("calendar/scan", "Scan", "# Scan", DateTimeOffset.UtcNow));
+
+        // Same shape as the ReadOnly test above, but zero steps — WispRiskClassifier's own
+        // rule classifies a wisp with no qualifying steps Mutating (wisp-risk-tiered-promotion).
+        var body = """{"description":"x","steps":[]}""";
+        var candidate = new DreamService.WispSuccessCandidate(
+            DefinitionHash: "h-abc",
+            Frequency: 4,
+            DistinctSessions: 3,
+            Description: "Per-account fan-out",
+            InvokingSkill: "calendar/scan",
+            Body: body);
+
+        var promotion = new DreamService.WispSuccessPromotionDto
+        {
+            TargetSkill = "calendar/scan",
+            Filename = "fanout.json",
+            ResourceType = SkillResourceType.Wisp,
+            Description = "fan-out asset",
+            DefinitionHash = "h-abc"
+        };
+
+        var existingSkillNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "calendar/scan" };
+        var attached = await DreamService.ApplyWispSuccessPromotionsAsync(
+            store, [candidate], existingSkillNames, [promotion], NullLogger.Instance, CancellationToken.None);
+
+        Assert.AreEqual(1, attached);
+
+        var entry = (await store.GetAsync("calendar/scan"))!.Manifest!.Single();
+        Assert.IsTrue(entry.Provisional, "Mutating-tier candidates must not land live");
+        Assert.AreEqual(WispRiskTier.Mutating, entry.RiskTier);
     }
 
     [TestMethod]

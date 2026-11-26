@@ -5279,7 +5279,8 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
         var attachedCount = 0;
         await RunPassAsync("wisp success analysis", async () =>
         {
-            var threshold = Math.Max(1, _options.WispSuccessFrequencyThreshold);
+            var readOnlyThreshold = Math.Max(1, _options.ReadOnlyWispSuccessFrequencyThreshold);
+            var mutatingThreshold = Math.Max(1, _options.WispSuccessFrequencyThreshold);
             var records = await _wispExecutionLog.QueryRecentAsync(
                 DateTimeOffset.UtcNow.AddDays(-7), maxResults: 1000);
 
@@ -5290,7 +5291,9 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
                 ? await _wispExecutionLog.QueryRecentAsync(DateTimeOffset.MinValue, maxResults: 5000)
                 : records;
 
-            if (records.Count < threshold && request is not { HasExplicitTargets: true })
+            // No group can clear either tier's bar if the total record count is already
+            // below the lower (ReadOnly) one, so that's the cheap pre-filter here.
+            if (records.Count < Math.Min(readOnlyThreshold, mutatingThreshold) && request is not { HasExplicitTargets: true })
             {
                 _logger.LogDebug(
                     "DreamService: wisp success analysis — only {Count} records; skipping",
@@ -5298,7 +5301,8 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
                 return;
             }
 
-            var groups = SelectWispSuccessCandidateGroups(records, allRecords, threshold, request);
+            var groups = SelectWispSuccessCandidateGroups(
+                records, allRecords, readOnlyThreshold, mutatingThreshold, _mcpToolDirectory, request);
 
             if (groups.Count == 0)
             {
@@ -5434,7 +5438,10 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
     /// description text or per-run literal values such as dates and account ids),
     /// falling back to DefinitionHash for legacy records written before the shape hash
     /// existed. A group normally needs every recorded run to have succeeded and the
-    /// cumulative count to meet <paramref name="threshold"/> — tighter than the failure
+    /// cumulative count to meet a tier-appropriate threshold — the group is classified
+    /// via <see cref="WispRiskClassifier"/> first, then compared against
+    /// <paramref name="readOnlyThreshold"/> or <paramref name="mutatingThreshold"/>
+    /// accordingly (#wisp-risk-tiered-promotion). Both are tighter than the failure
     /// pass intentionally, since zero false positives matters more here than recall.
     /// When <paramref name="request"/> names an explicit target (by shape hash or a
     /// description substring), that target's group is added from
@@ -5446,13 +5453,25 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
     internal static IReadOnlyList<IGrouping<string, WispExecutionRecord>> SelectWispSuccessCandidateGroups(
         IReadOnlyList<WispExecutionRecord> recentRecords,
         IReadOnlyList<WispExecutionRecord> allRecords,
-        int threshold,
+        int readOnlyThreshold,
+        int mutatingThreshold,
+        IMcpToolDirectory? directory,
         WispAnalysisTriggerRequest? request)
     {
         var byHash = recentRecords
             .Where(r => !string.IsNullOrEmpty(r.ShapeHash) || !string.IsNullOrEmpty(r.DefinitionHash))
             .GroupBy(r => !string.IsNullOrEmpty(r.ShapeHash) ? r.ShapeHash! : r.DefinitionHash)
-            .Where(g => g.Count() >= threshold && g.All(r => r.Succeeded))
+            .Where(g =>
+            {
+                // Classify before comparing to a threshold — never the other way around, or a
+                // Mutating-shaped group that merely clears the lower ReadOnly bar could ride
+                // along into candidacy without ever being checked against the real (higher)
+                // mutating threshold (#wisp-risk-tiered-promotion).
+                var tier = WispRiskClassifier.Classify(
+                    g.Select(r => r.DefinitionBody).FirstOrDefault(b => !string.IsNullOrEmpty(b)), directory);
+                var threshold = tier == WispRiskTier.ReadOnly ? readOnlyThreshold : mutatingThreshold;
+                return g.Count() >= threshold && g.All(r => r.Succeeded);
+            })
             .ToDictionary(g => g.Key!, g => g);
 
         if (request is { HasExplicitTargets: true })
@@ -5516,24 +5535,28 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
                 ? candidate.Description
                 : promotion.Description!;
 
-            // Pre-build the manifest entry so Provisional=false (dream-pass promotions
-            // are observed-repetition validated, not hypotheses) and DefinitionHash
-            // matches the source wisp record's hash.
-            // A wisp records the MCP tools it was proven against, so a later change to one
-            // sends it back to provisional (#647).
+            // Pre-build the manifest entry. DefinitionHash matches the source wisp record's
+            // hash. A wisp records the MCP tools it was proven against, so a later change to
+            // one sends it back to provisional (#647).
             var fingerprints = resourceType == SkillResourceType.Wisp
                 ? WispToolFingerprints.Capture(candidate.Body, mcpToolDirectory)
                 : null;
+            // Observed repetition alone is no longer enough to land live: a Mutating-shaped
+            // wisp still lands provisional, pending human approval (#wisp-risk-tiered-promotion);
+            // only a confirmed ReadOnly shape is non-provisional immediately.
+            var riskTier = WispRiskClassifier.Classify(candidate.Body, mcpToolDirectory);
+            var provisional = riskTier == WispRiskTier.Mutating;
             var entry = new SkillResource(
                 promotion.Filename!, resourceType, description,
-                Provisional: false,
+                Provisional: provisional,
                 CreatedAt: DateTimeOffset.UtcNow,
                 VerifyHint: null,
                 DefinitionHash: candidate.DefinitionHash,
-                ToolFingerprints: fingerprints);
+                ToolFingerprints: fingerprints,
+                RiskTier: riskTier);
             var input = new SkillResourceInput(
                 promotion.Filename!, resourceType, description, candidate.Body,
-                Provisional: false, ToolFingerprints: fingerprints);
+                Provisional: provisional, ToolFingerprints: fingerprints);
 
             var ok = await skillStore.AttachResourceAsync(promotion.TargetSkill!, input, entry);
             if (ok)

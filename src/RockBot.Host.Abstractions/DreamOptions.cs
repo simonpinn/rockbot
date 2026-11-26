@@ -612,6 +612,14 @@ public sealed class DreamOptions
     public int WispSuccessFrequencyThreshold { get; set; } = 3;
 
     /// <summary>
+    /// Minimum successful executions of the same definition hash required before the success pass
+    /// considers a confirmed-read-only wisp shape (see WispRiskClassifier) a promotion candidate.
+    /// Deliberately lower than WispSuccessFrequencyThreshold (the mutating-tier bar) — see
+    /// design/wisp-risk-tiered-promotion.md.
+    /// </summary>
+    public int ReadOnlyWispSuccessFrequencyThreshold { get; set; } = 1;
+
+    /// <summary>
     /// Whether the provisional skill-resource validation/demotion pass is enabled.
     /// Reads recent wisp records and resource checkouts, then flips provisional
     /// resources to non-provisional after repeated success or removes them after

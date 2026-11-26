@@ -1,3 +1,5 @@
+using RockBot.Tools;
+
 namespace RockBot.Host.Tests;
 
 /// <summary>
@@ -10,8 +12,16 @@ namespace RockBot.Host.Tests;
 [TestClass]
 public class DreamServiceWispAnalysisTriggerTests
 {
+    // Single-step wisp bodies used to drive WispRiskClassifier toward each tier
+    // (wisp-risk-tiered-promotion). Mirrors WispRiskClassifierTests' fixtures.
+    private const string ReadOnlyBody =
+        """{"description":"x","steps":[{"id":"s1","mode":"Direct","gateway":"Mcp","server":"graph-mail","tool":"list_messages","params":{}}]}""";
+    private const string MutatingBody =
+        """{"description":"x","steps":[{"id":"s1","mode":"Direct","gateway":"Mcp","server":"graph-mail","tool":"delete_message","params":{}}]}""";
+
     private static WispExecutionRecord Record(
-        string wispId, string shapeHash, bool succeeded, DateTimeOffset timestamp, string description = "x") =>
+        string wispId, string shapeHash, bool succeeded, DateTimeOffset timestamp, string description = "x",
+        string? definitionBody = null) =>
         new()
         {
             WispId = wispId,
@@ -23,7 +33,28 @@ public class DreamServiceWispAnalysisTriggerTests
             StepsCompleted = succeeded ? 1 : 0,
             DurationMs = 10,
             Timestamp = timestamp,
+            DefinitionBody = definitionBody,
         };
+
+    // Mirrors SpawnWispsExecutorTests' DirectoryWith/StubDirectory (RockBot.Wisp.Tests) and
+    // WispRiskClassifierTests' own equivalent (RockBot.Tools.Tests) — can't be shared across
+    // projects since all three are internal, so a local equivalent lives here too.
+    private static IMcpToolDirectory DirectoryWith(
+        params (string server, string tool, bool readOnly, bool destructive)[] tools)
+    {
+        var entries = new Dictionary<(string?, string), McpToolEntry>();
+        foreach (var (server, tool, readOnly, destructive) in tools)
+            entries[(server, tool)] = new McpToolEntry(server, tool, null, null, readOnly, destructive);
+        return new StubDirectory(entries);
+    }
+
+    private sealed class StubDirectory(Dictionary<(string?, string), McpToolEntry> entries) : IMcpToolDirectory
+    {
+        public IToolExecutor WrapperExecutor => throw new NotSupportedException();
+        public McpToolEntry? Resolve(string? serverName, string tool) => entries.GetValueOrDefault((serverName, tool));
+        public IReadOnlyList<McpToolEntry> ForServer(string serverName) => [];
+        public bool IsServerIndexed(string serverName) => false;
+    }
 
     [TestMethod]
     public void SelectCandidateGroups_NoRequest_OnlyKeepsGroupsMeetingThreshold()
@@ -38,7 +69,8 @@ public class DreamServiceWispAnalysisTriggerTests
         };
 
         var groups = DreamService.SelectWispSuccessCandidateGroups(
-            recentRecords: recent, allRecords: recent, threshold: 3, request: null);
+            recentRecords: recent, allRecords: recent, readOnlyThreshold: 3, mutatingThreshold: 3,
+            directory: null, request: null);
 
         Assert.AreEqual(1, groups.Count);
         Assert.AreEqual("hot-hash", groups[0].Key);
@@ -56,7 +88,8 @@ public class DreamServiceWispAnalysisTriggerTests
         };
 
         var groups = DreamService.SelectWispSuccessCandidateGroups(
-            recentRecords: recent, allRecords: recent, threshold: 3, request: null);
+            recentRecords: recent, allRecords: recent, readOnlyThreshold: 3, mutatingThreshold: 3,
+            directory: null, request: null);
 
         Assert.AreEqual(0, groups.Count);
     }
@@ -73,7 +106,8 @@ public class DreamServiceWispAnalysisTriggerTests
         var request = new WispAnalysisTriggerRequest(TargetShapeHashes: ["rare-hash"]);
 
         var groups = DreamService.SelectWispSuccessCandidateGroups(
-            recentRecords: recent, allRecords: old, threshold: 3, request: request);
+            recentRecords: recent, allRecords: old, readOnlyThreshold: 3, mutatingThreshold: 3,
+            directory: null, request: request);
 
         Assert.AreEqual(1, groups.Count);
         Assert.AreEqual("rare-hash", groups[0].Key);
@@ -91,7 +125,8 @@ public class DreamServiceWispAnalysisTriggerTests
         var request = new WispAnalysisTriggerRequest(DescriptionContains: "ALX board");
 
         var groups = DreamService.SelectWispSuccessCandidateGroups(
-            recentRecords: [], allRecords: old, threshold: 3, request: request);
+            recentRecords: [], allRecords: old, readOnlyThreshold: 3, mutatingThreshold: 3,
+            directory: null, request: request);
 
         Assert.AreEqual(1, groups.Count);
         Assert.AreEqual("board-scan-hash", groups[0].Key);
@@ -110,7 +145,8 @@ public class DreamServiceWispAnalysisTriggerTests
         var request = new WispAnalysisTriggerRequest(TargetShapeHashes: ["rare-hash"]);
 
         var groups = DreamService.SelectWispSuccessCandidateGroups(
-            recentRecords: [], allRecords: old, threshold: 3, request: request);
+            recentRecords: [], allRecords: old, readOnlyThreshold: 3, mutatingThreshold: 3,
+            directory: null, request: request);
 
         Assert.AreEqual(0, groups.Count, "a targeted candidate with any failed run must never be force-included");
     }
@@ -129,7 +165,8 @@ public class DreamServiceWispAnalysisTriggerTests
         var request = new WispAnalysisTriggerRequest(TargetShapeHashes: ["hot-hash"]);
 
         var groups = DreamService.SelectWispSuccessCandidateGroups(
-            recentRecords: recent, allRecords: recent, threshold: 3, request: request);
+            recentRecords: recent, allRecords: recent, readOnlyThreshold: 3, mutatingThreshold: 3,
+            directory: null, request: request);
 
         Assert.AreEqual(1, groups.Count);
         Assert.AreEqual(3, groups[0].Count());
@@ -149,9 +186,42 @@ public class DreamServiceWispAnalysisTriggerTests
         var request = new WispAnalysisTriggerRequest(TargetShapeHashes: ["no-such-hash"]);
 
         var groups = DreamService.SelectWispSuccessCandidateGroups(
-            recentRecords: recent, allRecords: recent, threshold: 3, request: request);
+            recentRecords: recent, allRecords: recent, readOnlyThreshold: 3, mutatingThreshold: 3,
+            directory: null, request: request);
 
         Assert.AreEqual(1, groups.Count);
         Assert.AreEqual("hot-hash", groups[0].Key);
+    }
+
+    // ── Risk-tiered thresholds (wisp-risk-tiered-promotion) ─────────────────────
+
+    [TestMethod]
+    public void SelectGroups_ReadOnlyShapeBelowMutatingThreshold_StillSelectedAtReadOnlyThreshold()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var readOnlyRecord = Record("w1", "ro-hash", true, now, definitionBody: ReadOnlyBody);
+        var directory = DirectoryWith(("graph-mail", "list_messages", readOnly: true, destructive: false));
+
+        var groups = DreamService.SelectWispSuccessCandidateGroups(
+            recentRecords: [readOnlyRecord], allRecords: [readOnlyRecord],
+            readOnlyThreshold: 1, mutatingThreshold: 3, directory: directory, request: null);
+
+        Assert.AreEqual(1, groups.Count);
+    }
+
+    [TestMethod]
+    public void SelectGroups_MutatingShapeBelowMutatingThreshold_NotSelected()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var mutRecord1 = Record("w1", "mut-hash", true, now, definitionBody: MutatingBody);
+        var mutRecord2 = Record("w2", "mut-hash", true, now, definitionBody: MutatingBody);
+        // delete_message resolves with destructive=true, so WispRiskClassifier forces Mutating.
+        var directory = DirectoryWith(("graph-mail", "delete_message", readOnly: false, destructive: true));
+
+        var groups = DreamService.SelectWispSuccessCandidateGroups(
+            recentRecords: [mutRecord1, mutRecord2], allRecords: [mutRecord1, mutRecord2],
+            readOnlyThreshold: 1, mutatingThreshold: 3, directory: directory, request: null);
+
+        Assert.AreEqual(0, groups.Count, "the lower ReadOnly threshold must not leak into the Mutating lane");
     }
 }
