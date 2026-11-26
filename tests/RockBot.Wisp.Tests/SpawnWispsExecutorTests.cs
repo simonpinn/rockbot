@@ -470,6 +470,58 @@ public class SpawnWispsExecutorTests
         StringAssert.Contains(formatted, "slow_tool");
     }
 
+    // ── Eager promotion: RiskTier stamping (wisp-risk-tiered-promotion) ────────
+    //
+    // TryEagerPromoteAsync's "promotion enabled" path otherwise has no coverage in this file —
+    // CreateSpawnExecutor below passes executionLog: null and omits skillStore, so every test
+    // using it early-returns out of TryEagerPromoteAsync before it does anything. These two
+    // tests exist only to prove the new RiskTier stamp on the attached SkillResource; general
+    // eager-promotion mechanics (threshold, session-prefix gating, dedup by shape, invoking-skill
+    // resolution) are already covered end-to-end by EagerPromotionTests in
+    // ShapeHashAndEagerPromotionTests.cs, whose fakes (TrackingWispExecutionLog, InMemorySkillStore,
+    // InMemorySkillUsageStore) this reuses.
+
+    [TestMethod]
+    public async Task TryEagerPromote_ReadOnlyShape_AttachesWithReadOnlyRiskTier()
+    {
+        var skillStore = new InMemorySkillStore();
+        await skillStore.SaveAsync(new Skill("patrol/calendar-scan", "Scan", "# Scan", DateTimeOffset.UtcNow));
+        var usage = new InMemorySkillUsageStore();
+        usage.Append("patrol/heartbeat-patrol", "patrol/calendar-scan", DateTimeOffset.UtcNow.AddMinutes(-1));
+        var directory = DirectoryWith(("graph-mail", "list_messages", readOnly: true, destructive: false));
+        var executor = CreateSpawnExecutorWithPromotion(skillStore, directory, usage, out _);
+
+        // Threshold defaults to 2: run the identical read-only shape twice from a "patrol/..."
+        // session so the second run's TryEagerPromoteAsync crosses it and attaches the resource.
+        await executor.ExecuteAsync(McpStepRequest("patrol/heartbeat-patrol", "graph-mail", "list_messages"), CancellationToken.None);
+        await executor.ExecuteAsync(McpStepRequest("patrol/heartbeat-patrol", "graph-mail", "list_messages"), CancellationToken.None);
+        await Task.Delay(150); // let fire-and-forget LogExecutionAsync/TryEagerPromoteAsync finish
+
+        var skill = await skillStore.GetAsync("patrol/calendar-scan");
+        var entry = skill!.Manifest!.Single();
+        Assert.AreEqual(WispRiskTier.ReadOnly, entry.RiskTier);
+    }
+
+    [TestMethod]
+    public async Task TryEagerPromote_MutatingShape_AttachesWithMutatingRiskTier()
+    {
+        var skillStore = new InMemorySkillStore();
+        await skillStore.SaveAsync(new Skill("patrol/calendar-scan", "Scan", "# Scan", DateTimeOffset.UtcNow));
+        var usage = new InMemorySkillUsageStore();
+        usage.Append("patrol/heartbeat-patrol", "patrol/calendar-scan", DateTimeOffset.UtcNow.AddMinutes(-1));
+        // Same step shape as the read-only test, but the resolved tool is destructive.
+        var directory = DirectoryWith(("graph-mail", "delete_message", readOnly: false, destructive: true));
+        var executor = CreateSpawnExecutorWithPromotion(skillStore, directory, usage, out _);
+
+        await executor.ExecuteAsync(McpStepRequest("patrol/heartbeat-patrol", "graph-mail", "delete_message"), CancellationToken.None);
+        await executor.ExecuteAsync(McpStepRequest("patrol/heartbeat-patrol", "graph-mail", "delete_message"), CancellationToken.None);
+        await Task.Delay(150);
+
+        var skill = await skillStore.GetAsync("patrol/calendar-scan");
+        var entry = skill!.Manifest!.Single();
+        Assert.AreEqual(WispRiskTier.Mutating, entry.RiskTier);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     // ── #686: the batch's outcome and its nested calls ──────────────────────
@@ -707,6 +759,75 @@ public class SpawnWispsExecutorTests
         var wispExecutor = new WispExecutor(registry, memory, agentLoopRunner: null!, options, wispLogger);
         return new SpawnWispsExecutor(wispExecutor, executionLog: null, feedbackStore: null,
             memory, options, spawnLogger);
+    }
+
+    /// <summary>
+    /// "Promotion enabled" variant of <see cref="CreateSpawnExecutor"/> — deliberately not a
+    /// modification of it (other tests above depend on its "promotion disabled" behavior).
+    /// Wires a real <see cref="TrackingWispExecutionLog"/> (so <c>sameShape.Count</c> can cross
+    /// <see cref="WispOptions.EagerScheduledTaskPromotionThreshold"/>), the given
+    /// <paramref name="skillStore"/>/<paramref name="skillUsageStore"/> (so
+    /// <c>ResolveInvokingSkillAsync</c> has a skill to attach to), and the given
+    /// <paramref name="directory"/> (so <c>WispRiskClassifier.Classify</c> has hints to classify
+    /// against). Registers a generic <c>mcp_invoke_tool</c> executor that always succeeds, since
+    /// every test using this helper drives a gateway=Mcp step.
+    /// </summary>
+    private static SpawnWispsExecutor CreateSpawnExecutorWithPromotion(
+        ISkillStore skillStore, IMcpToolDirectory? directory, ISkillUsageStore skillUsageStore,
+        out IWispExecutionLog executionLog)
+    {
+        var registry = new FakeToolRegistry();
+        registry.Register(
+            new ToolRegistration { Name = "mcp_invoke_tool", Description = "Invoke an MCP tool", Source = "mcp" },
+            new FakeToolExecutor("ok"));
+        var memory = new FakeWorkingMemory();
+        var options = new WispOptions();
+        var wispExecutor = new WispExecutor(registry, memory, agentLoopRunner: null!, options,
+            NullLogger<WispExecutor>.Instance);
+        var log = new TrackingWispExecutionLog();
+        executionLog = log;
+        return new SpawnWispsExecutor(wispExecutor, log, feedbackStore: null, memory, options,
+            NullLogger<SpawnWispsExecutor>.Instance, skillStore: skillStore,
+            skillUsageStore: skillUsageStore, mcpToolDirectory: directory);
+    }
+
+    /// <summary>A single-step spawn_wisps request for a direct, gateway=Mcp step.</summary>
+    private static ToolInvokeRequest McpStepRequest(string sessionId, string server, string tool) => new()
+    {
+        ToolCallId = Guid.NewGuid().ToString("N")[..8],
+        ToolName = "spawn_wisps",
+        SessionId = sessionId,
+        Arguments = $$"""
+        {
+          "definitions": [
+            {
+              "description": "Eager promotion risk-tier test",
+              "steps": [
+                { "id": "s1", "mode": "Direct", "gateway": "Mcp", "server": "{{server}}", "tool": "{{tool}}", "params": { "folder": "inbox" } }
+              ]
+            }
+          ]
+        }
+        """
+    };
+
+    // Mirrors WispRiskClassifierTests' DirectoryWith/StubDirectory (RockBot.Tools.Tests) — can't
+    // be shared across projects since both are internal, so a local equivalent lives here too.
+    private static IMcpToolDirectory DirectoryWith(
+        params (string server, string tool, bool readOnly, bool destructive)[] tools)
+    {
+        var entries = new Dictionary<(string?, string), McpToolEntry>();
+        foreach (var (server, tool, readOnly, destructive) in tools)
+            entries[(server, tool)] = new McpToolEntry(server, tool, null, null, readOnly, destructive);
+        return new StubDirectory(entries);
+    }
+
+    private sealed class StubDirectory(Dictionary<(string?, string), McpToolEntry> entries) : IMcpToolDirectory
+    {
+        public IToolExecutor WrapperExecutor => throw new NotSupportedException();
+        public McpToolEntry? Resolve(string? serverName, string tool) => entries.GetValueOrDefault((serverName, tool));
+        public IReadOnlyList<McpToolEntry> ForServer(string serverName) => [];
+        public bool IsServerIndexed(string serverName) => false;
     }
 }
 
