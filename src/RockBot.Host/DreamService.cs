@@ -5857,6 +5857,7 @@ internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTri
                         {
                             Provisional = false,
                             RiskTier = effectiveTier,
+                            AwaitingApproval = false,
                         };
                         if (await _skillStore.UpdateResourceMetadataAsync(skillName, promotedEntry))
                         {

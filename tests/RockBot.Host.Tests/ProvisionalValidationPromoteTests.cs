@@ -336,6 +336,29 @@ public class ProvisionalValidationPromoteTests
         Assert.AreEqual(1, publisher.Published.Count, "the new body gets its own approval request");
     }
 
+    [TestMethod]
+    public async Task Promote_StaleAwaitingApproval_ReclassifiedReadOnly_ClearsAwaitingApproval()
+    {
+        // A candidate parked AwaitingApproval=true under a Mutating classification (e.g. the MCP
+        // directory wasn't indexed yet) can later reclassify ReadOnly from the same body once the
+        // directory resolves. That cycle takes the ReadOnly promote branch, not the Mutating one —
+        // it must still clear AwaitingApproval, or the resource goes live with a stale pending card
+        // still showing (final-review re-review M1): a stray Reject on that card would then delete
+        // a now-live reflex.
+        var skillStore = SeedStore(ProvisionalResource(WispRiskTier.Mutating, awaitingApproval: true), ReadOnlyBody);
+        var publisher = new RecordingPublisher();
+
+        var service = CreateService(
+            skillStore, new StubWispExecutionLog(ThreeDistinctSessionSuccesses()), publisher, Agent, NewDirectory());
+
+        await ((IDreamCycleTrigger)service).TriggerWispAnalysisAsync();
+
+        var entry = (await skillStore.GetAsync(SkillName))!.Manifest!.Single();
+        Assert.IsFalse(entry.Provisional, "reclassified ReadOnly this cycle — validates on the lower bar");
+        Assert.IsFalse(entry.AwaitingApproval, "must not leave a live reflex still flagged as pending human approval");
+        Assert.AreEqual(WispRiskTier.ReadOnly, entry.RiskTier);
+    }
+
     // ── Fakes (local equivalents — RockBot.Host.Tests fakes are internal and can't be shared
     // across test files any more than across projects; mirrors DreamServiceTriggerTests' and
     // DreamServiceWispSuccessTests' own local copies) ──────────────────────────────────────
