@@ -56,6 +56,43 @@
         }
     </div>
 
+    <div class="p-3 border-bottom">
+        <h2 class="h6">Awaiting approval</h2>
+        @if (Feed.PendingApprovals.Count == 0)
+        {
+            <p class="text-muted small mb-0">No candidates are awaiting approval.</p>
+        }
+        else
+        {
+            <table class="table table-sm">
+                <thead>
+                    <tr>
+                        <th>Skill</th>
+                        <th>Filename</th>
+                        <th>Description</th>
+                        <th>Success count</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var evt in Feed.PendingApprovals)
+                    {
+                        <tr>
+                            <td><code>@evt.SkillName</code></td>
+                            <td><code>@evt.Filename</code></td>
+                            <td>@evt.Description</td>
+                            <td>@evt.SuccessCount</td>
+                            <td class="text-end">
+                                <button class="btn btn-sm btn-success" @onclick="() => ApproveAsync(evt)">Approve</button>
+                                <button class="btn btn-sm btn-danger" @onclick="() => RejectAsync(evt)">Reject</button>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        }
+    </div>
+
     <div class="flex-grow-1 overflow-auto p-3">
         @if (Feed.Events.Count == 0)
         {
@@ -170,6 +207,19 @@
         {
             _cycleBusy = false;
         }
+    }
+
+    private async Task ApproveAsync(ReflexApprovalRequestedEvent evt)
+    {
+        await ProxyService.SendReflexApprovalDecisionAsync(new ReflexApprovalDecision(evt.SkillName, evt.Filename, Approved: true));
+        Feed.RemovePending(evt.SkillName, evt.Filename); // optimistic — see design doc's noted v1 gap
+        // for a second concurrent Blazor session's view
+    }
+
+    private async Task RejectAsync(ReflexApprovalRequestedEvent evt)
+    {
+        await ProxyService.SendReflexApprovalDecisionAsync(new ReflexApprovalDecision(evt.SkillName, evt.Filename, Approved: false));
+        Feed.RemovePending(evt.SkillName, evt.Filename);
     }
 
     public void Dispose()

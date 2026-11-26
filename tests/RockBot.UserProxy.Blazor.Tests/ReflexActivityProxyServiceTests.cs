@@ -42,6 +42,36 @@ public class ReflexActivityProxyServiceTests
     }
 
     [TestMethod]
+    public async Task StartAsync_SubscribesToTheAgentScopedReflexApprovalRequestedTopic()
+    {
+        var subscriber = new FakeMessageSubscriber();
+        var service = NewService(subscriber, out _);
+
+        await service.StartAsync(CancellationToken.None);
+
+        var approvalSubscription = subscriber.Subscriptions.Single(s => s.Topic == "cognition.reflex.approval.requested.RockBot");
+        Assert.IsNotNull(approvalSubscription);
+    }
+
+    [TestMethod]
+    public async Task InboundReflexApprovalRequestedEvent_AddsToStateServiceAsPending()
+    {
+        var subscriber = new FakeMessageSubscriber();
+        var service = NewService(subscriber, out var state);
+        await service.StartAsync(CancellationToken.None);
+
+        var evt = new ReflexApprovalRequestedEvent("calendar/scan", "fanout.json", "desc", 3, DateTimeOffset.UtcNow);
+        var envelope = evt.ToEnvelope<ReflexApprovalRequestedEvent>(source: "RockBot");
+        var approvalSubscription = subscriber.Subscriptions.Single(s => s.Topic == "cognition.reflex.approval.requested.RockBot");
+
+        var result = await approvalSubscription.Handler(envelope, CancellationToken.None);
+
+        Assert.AreEqual(MessageResult.Ack, result);
+        Assert.AreEqual(1, state.PendingApprovals.Count);
+        Assert.AreEqual("fanout.json", state.PendingApprovals.Single().Filename);
+    }
+
+    [TestMethod]
     public async Task StopAsync_DisposesTheSubscription()
     {
         var subscriber = new FakeMessageSubscriber();
@@ -50,7 +80,7 @@ public class ReflexActivityProxyServiceTests
 
         await service.StopAsync(CancellationToken.None);
 
-        Assert.IsTrue(subscriber.Subscription!.Disposed);
+        Assert.IsTrue(subscriber.Subscriptions.All(s => s.Disposed));
     }
 
     private static ReflexActivityProxyService NewService(
@@ -65,7 +95,10 @@ public class ReflexActivityProxyServiceTests
 
 internal sealed class FakeMessageSubscriber : IMessageSubscriber
 {
-    public FakeSubscription? Subscription { get; private set; }
+    public List<FakeSubscription> Subscriptions { get; } = [];
+
+    /// <summary>The first subscription made, for tests that only care about one.</summary>
+    public FakeSubscription? Subscription => Subscriptions.Count > 0 ? Subscriptions[0] : null;
 
     public Task<ISubscription> SubscribeAsync(
         string topic,
@@ -74,8 +107,9 @@ internal sealed class FakeMessageSubscriber : IMessageSubscriber
         CancellationToken cancellationToken = default,
         int dispatchConcurrency = 1)
     {
-        Subscription = new FakeSubscription(topic, subscriptionName, handler);
-        return Task.FromResult<ISubscription>(Subscription);
+        var subscription = new FakeSubscription(topic, subscriptionName, handler);
+        Subscriptions.Add(subscription);
+        return Task.FromResult<ISubscription>(subscription);
     }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;

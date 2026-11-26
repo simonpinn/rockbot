@@ -66,4 +66,20 @@ public class ReflexActivityStateServiceTests
 
         Assert.AreEqual(1, state.Events.Count);
     }
+
+    [TestMethod]
+    public void AddPending_ThenRemovePending_ReflectsInState()
+    {
+        var state = new ReflexActivityStateService();
+        var changed = 0;
+        state.OnStateChanged += () => changed++;
+
+        state.AddPending(new ReflexApprovalRequestedEvent("calendar/scan", "fanout.json", "desc", 3, DateTimeOffset.UtcNow));
+        Assert.AreEqual(1, state.PendingApprovals.Count);
+        Assert.AreEqual(1, changed);
+
+        state.RemovePending("calendar/scan", "fanout.json");
+        Assert.AreEqual(0, state.PendingApprovals.Count);
+        Assert.AreEqual(2, changed);
+    }
 }

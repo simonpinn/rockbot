@@ -18,18 +18,25 @@ public sealed class ReflexActivityProxyService(
     ILogger<ReflexActivityProxyService> logger) : IHostedService
 {
     private ISubscription? _subscription;
+    private ISubscription? _approvalSubscription;
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         var topic = $"{UserProxyTopics.ReflexFired}.{options.Value.AgentName}";
         _subscription = await subscriber.SubscribeAsync(
             topic, $"reflex-activity.{options.Value.ProxyId}", HandleAsync, cancellationToken);
+
+        var approvalTopic = $"{UserProxyTopics.ReflexApprovalRequested}.{options.Value.AgentName}";
+        _approvalSubscription = await subscriber.SubscribeAsync(
+            approvalTopic, $"reflex-activity-approvals.{options.Value.ProxyId}", HandleApprovalRequestedAsync, cancellationToken);
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         if (_subscription is not null)
             await _subscription.DisposeAsync();
+        if (_approvalSubscription is not null)
+            await _approvalSubscription.DisposeAsync();
     }
 
     private Task<MessageResult> HandleAsync(MessageEnvelope envelope, CancellationToken ct)
@@ -43,6 +50,22 @@ public sealed class ReflexActivityProxyService(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to parse a reflex-fired event");
+        }
+
+        return Task.FromResult(MessageResult.Ack);
+    }
+
+    private Task<MessageResult> HandleApprovalRequestedAsync(MessageEnvelope envelope, CancellationToken ct)
+    {
+        try
+        {
+            var evt = envelope.GetPayload<ReflexApprovalRequestedEvent>();
+            if (evt is not null)
+                state.AddPending(evt);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to parse a reflex-approval-requested event");
         }
 
         return Task.FromResult(MessageResult.Ack);
