@@ -388,12 +388,88 @@ internal sealed class StubRulesStore : IRulesStore
     public Task RemoveAsync(string rule) => Task.CompletedTask;
 }
 
+/// <summary>
+/// In-memory fake of <see cref="ISkillStore"/> shared across RockBot.Agent.Tests. Tracks real
+/// state (unlike a pure no-op stub) so handler tests can save/attach/update/remove and then
+/// assert on what comes back from <see cref="GetAsync"/>.
+/// </summary>
 internal sealed class StubSkillStore : ISkillStore
 {
-    public Task SaveAsync(Skill skill) => Task.CompletedTask;
-    public Task<Skill?> GetAsync(string name) => Task.FromResult<Skill?>(null);
-    public Task<IReadOnlyList<Skill>> ListAsync() => Task.FromResult<IReadOnlyList<Skill>>([]);
-    public Task DeleteAsync(string name) => Task.CompletedTask;
+    private readonly Dictionary<string, Skill> _skills = [];
+
+    public Task SaveAsync(Skill skill)
+    {
+        _skills[skill.Name] = skill;
+        return Task.CompletedTask;
+    }
+
+    public Task<Skill?> GetAsync(string name) =>
+        Task.FromResult(_skills.TryGetValue(name, out var skill) ? skill : null);
+
+    public Task<IReadOnlyList<Skill>> ListAsync() =>
+        Task.FromResult<IReadOnlyList<Skill>>(_skills.Values.ToList());
+
+    public Task DeleteAsync(string name)
+    {
+        _skills.Remove(name);
+        return Task.CompletedTask;
+    }
+
     public Task<IReadOnlyList<Skill>> SearchAsync(string query, int maxResults = 5, CancellationToken ct = default, float[]? queryEmbedding = null) =>
         Task.FromResult<IReadOnlyList<Skill>>([]);
+
+    public Task<bool> AttachResourceAsync(string skillName, SkillResourceInput resource, SkillResource? manifestEntry = null)
+    {
+        if (!_skills.TryGetValue(skillName, out var skill))
+            return Task.FromResult(false);
+
+        var entry = manifestEntry ?? new SkillResource(
+            resource.Filename, resource.Type, resource.Description,
+            Provisional: resource.Provisional, CreatedAt: DateTimeOffset.UtcNow,
+            VerifyHint: resource.VerifyHint, DefinitionHash: resource.DefinitionHash,
+            ToolFingerprints: resource.ToolFingerprints);
+
+        var manifest = (skill.Manifest ?? [])
+            .Where(r => !string.Equals(r.Filename, resource.Filename, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        manifest.Add(entry);
+        _skills[skillName] = skill with { Manifest = manifest };
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> RemoveResourceAsync(string skillName, string filename)
+    {
+        if (!_skills.TryGetValue(skillName, out var skill) || skill.Manifest is null)
+            return Task.FromResult(false);
+
+        var manifest = skill.Manifest
+            .Where(r => !string.Equals(r.Filename, filename, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (manifest.Count == skill.Manifest.Count)
+            return Task.FromResult(false);
+
+        _skills[skillName] = skill with { Manifest = manifest.Count == 0 ? null : manifest };
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> UpdateResourceMetadataAsync(string skillName, SkillResource updated)
+    {
+        if (!_skills.TryGetValue(skillName, out var skill) || skill.Manifest is null)
+            return Task.FromResult(false);
+
+        var matched = false;
+        var manifest = skill.Manifest.Select(r =>
+        {
+            if (!string.Equals(r.Filename, updated.Filename, StringComparison.OrdinalIgnoreCase))
+                return r;
+            matched = true;
+            return updated;
+        }).ToList();
+
+        if (!matched)
+            return Task.FromResult(false);
+
+        _skills[skillName] = skill with { Manifest = manifest };
+        return Task.FromResult(true);
+    }
 }

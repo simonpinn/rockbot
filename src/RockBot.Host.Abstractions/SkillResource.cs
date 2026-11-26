@@ -49,6 +49,11 @@ namespace RockBot.Host;
 /// ReadOnly-tier or legacy (RiskTier == null) resources, which validate the existing
 /// statistical way with no extra gate. See design/wisp-risk-tiered-promotion.md.
 /// </param>
+/// <param name="PromotedBy">
+/// How this resource earned trust outside the normal statistical count, or null when it
+/// validated the ordinary way. Set to "human-approval" when a Mutating-tier candidate is
+/// approved through the Reflex Activity panel. See design/wisp-risk-tiered-promotion.md.
+/// </param>
 public sealed record SkillResource(
     string Filename,
     SkillResourceType Type,
@@ -59,4 +64,5 @@ public sealed record SkillResource(
     string? DefinitionHash = null,
     IReadOnlyDictionary<string, string>? ToolFingerprints = null,
     RockBot.Tools.WispRiskTier? RiskTier = null,
-    bool AwaitingApproval = false);
+    bool AwaitingApproval = false,
+    string? PromotedBy = null);
