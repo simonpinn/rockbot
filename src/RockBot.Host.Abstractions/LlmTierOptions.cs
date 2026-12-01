@@ -16,6 +16,17 @@ public sealed class LlmTierConfig
     public string? ModelId  { get; set; }
 
     /// <summary>
+    /// Anthropic workspace ID to send as the <c>anthropic-workspace-id</c> header on every
+    /// request to this tier's endpoint. Only needed when <see cref="ApiKey"/> is a personal
+    /// key (tied to the user, not pinned to one workspace) — Anthropic rejects such a key
+    /// with "This API key is not scoped to a workspace..." unless every request carries this
+    /// header. A dedicated workspace (service-account) key needs nothing here. Null (the
+    /// default) sends no header, leaving the request byte-identical to before this setting
+    /// existed. See <c>AnthropicWorkspacePolicy</c>.
+    /// </summary>
+    public string? WorkspaceId { get; set; }
+
+    /// <summary>
     /// How hard a reasoning model may think before answering: <c>minimal</c>, <c>low</c>,
     /// <c>medium</c>, <c>high</c>, or <c>none</c> to disable reasoning outright. Null (the
     /// default) sends no reasoning field at all, leaving the provider's own default in place

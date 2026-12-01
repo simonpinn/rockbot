@@ -533,4 +533,20 @@ public sealed class UserProxyServiceTests
         Assert.IsNotNull(result);
         Assert.AreEqual(0, result.Turns.Count);
     }
+
+    [TestMethod]
+    public async Task SendReflexApprovalDecisionAsync_PublishesToExpectedTopic()
+    {
+        var decision = new ReflexApprovalDecision("calendar/scan", "fanout.json", Approved: true);
+
+        await _service.SendReflexApprovalDecisionAsync(decision);
+
+        var (topic, envelope) = _publisher.Published.Single();
+        Assert.AreEqual($"{UserProxyTopics.ReflexApprovalDecision}.{_options.AgentName}", topic);
+        var payload = envelope.GetPayload<ReflexApprovalDecision>();
+        Assert.IsNotNull(payload);
+        Assert.AreEqual("calendar/scan", payload.SkillName);
+        Assert.AreEqual("fanout.json", payload.Filename);
+        Assert.IsTrue(payload.Approved);
+    }
 }

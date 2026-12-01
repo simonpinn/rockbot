@@ -88,15 +88,28 @@ internal sealed class SkillResourceApplier : IRepairTargetApplier
         var resourceType = change.Type ?? SkillResourceType.Wisp;
         var description = change.Description ?? change.Filename!;
 
-        // A wisp records the MCP tools it calls as they are now (#647).
+        // A wisp records the MCP tools it calls as they are now (#647), and the risk tier of the
+        // (possibly LLM-rewritten) body, so a Mutating rewrite can't validate without human
+        // approval (#wisp-risk-tiered-promotion). The entry is always built fresh — a rewrite
+        // never inherits a prior AwaitingApproval/PromotedBy from the body it replaces.
+        var isWisp = resourceType == SkillResourceType.Wisp;
+        var fingerprints = isWisp
+            ? WispToolFingerprints.Capture(change.Content, _mcpToolDirectory)
+            : null;
         var input = new SkillResourceInput(
             change.Filename!, resourceType, description, change.Content!,
             Provisional: true,
             VerifyHint: change.VerifyHint,
-            ToolFingerprints: resourceType == SkillResourceType.Wisp
-                ? WispToolFingerprints.Capture(change.Content, _mcpToolDirectory)
-                : null);
-        var attached = await _skillStore.AttachResourceAsync(change.Skill!, input);
+            ToolFingerprints: fingerprints);
+        var entry = new SkillResource(
+            change.Filename!, resourceType, description,
+            Provisional: true,
+            CreatedAt: DateTimeOffset.UtcNow,
+            VerifyHint: change.VerifyHint,
+            DefinitionHash: FileSkillStore.ComputeDefinitionHash(change.Content!),
+            ToolFingerprints: fingerprints,
+            RiskTier: isWisp ? WispRiskClassifier.Classify(change.Content, _mcpToolDirectory) : null);
+        var attached = await _skillStore.AttachResourceAsync(change.Skill!, input, entry);
         if (!attached)
             throw new InvalidOperationException($"Skill '{change.Skill}' not found.");
 

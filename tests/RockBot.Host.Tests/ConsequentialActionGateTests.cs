@@ -36,6 +36,7 @@ public class ConsequentialActionGateTests
     [DataRow("mcp_invoke_tool", """{"server_name":"mail","tool_name":"forward_message"}""", true)]
     [DataRow("schedule_task", null, true)]
     [DataRow("cancel_scheduled_task", null, true)]
+    [DataRow("reflex__da8b3366e7837c2c", null, true)]            // reflex tool: opaque name, assume consequential
     [DataRow("calendar-mcp__list_events", null, false)]
     [DataRow("mcp_invoke_tool", "server_name=calendar-mcp, tool_name=get_event", false)]
     [DataRow("file_write", "path=drafts/talk.md", false)]
@@ -345,7 +346,7 @@ public class ConsequentialActionGateTests
 
     // Shared with ToolCallOutcomeTests (#686).
     internal static AgentLoopRunner CreateRunner(IChatClient model, bool textBased, AgentHostOptions host,
-        IToolCallLog? toolCallLog = null)
+        IToolCallLog? toolCallLog = null, ModelBehavior? behaviorOverride = null)
     {
         var profileOpts = Options.Create(new AgentProfileOptions
         {
@@ -353,7 +354,7 @@ public class ConsequentialActionGateTests
         });
         Directory.CreateDirectory(profileOpts.Value.BasePath);
         var clock = new AgentClock(new ConfigurationBuilder().Build(), profileOpts, NullLogger<AgentClock>.Instance);
-        var behavior = new ModelBehavior { UseTextBasedToolCalling = textBased };
+        var behavior = behaviorOverride ?? new ModelBehavior { UseTextBasedToolCalling = textBased };
         var hostOptions = Options.Create(host);
         var workingMemory = new StubWorkingMemory();
 

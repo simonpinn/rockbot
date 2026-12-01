@@ -34,4 +34,31 @@ public static class UserProxyTopics
     // shared volume and hands back a path reference. The only topic that carries bytes.
     public const string AttachmentUploadRequest = "user.attachment.upload.request";
     public const string AttachmentUploadResponse = "user.attachment.upload.response";
+
+    /// <summary>
+    /// Broadcasts every reflex-tool execution (<see cref="ReflexFiredEvent"/>) — deliberately
+    /// outside the <c>user.*</c>/<c>agent.*</c> families, since a stimulus-triggered fire has no
+    /// owning chat session or agent-info request/response shape. See
+    /// <c>design/cognitive-tiers.md</c>, "Visibility".
+    /// </summary>
+    public const string ReflexFired = "cognition.reflex.fired";
+
+    /// <summary>A Mutating-tier wisp resource cleared validation and needs human sign-off
+    /// (<see cref="ReflexApprovalRequestedEvent"/>). No owning chat session, same family as
+    /// ReflexFired — see cognitive-tiers.md "Visibility" and design/wisp-risk-tiered-promotion.md.</summary>
+    public const string ReflexApprovalRequested = "cognition.reflex.approval.requested";
+
+    /// <summary>A human's decision on a pending reflex approval, published from the Blazor UI's
+    /// own outbound path — never from any agent-internal code. Deliberately not session-correlated,
+    /// unlike UserFeedback/McpAnswer: the Reflex Activity panel isn't scoped to one chat turn. See
+    /// design/wisp-risk-tiered-promotion.md.</summary>
+    public const string ReflexApprovalDecision = "user.reflex.approval.decision";
+
+    /// <summary>Starts a full on-demand dream cycle (<see cref="DreamCycleTriggerRequest"/>).</summary>
+    public const string DreamCycleTriggerRequest = "cognition.dream.trigger.request";
+    public const string DreamCycleTriggerResponse = "cognition.dream.trigger.response";
+
+    /// <summary>Runs the scoped wisp-success/provisional-validation passes on demand (<see cref="WispAnalysisTriggerRequest"/>).</summary>
+    public const string WispAnalysisTriggerRequest = "cognition.dream.wispAnalysis.request";
+    public const string WispAnalysisTriggerResponse = "cognition.dream.wispAnalysis.response";
 }

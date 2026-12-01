@@ -1,4 +1,5 @@
 using System.ClientModel;
+using System.ClientModel.Primitives;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -42,11 +43,21 @@ builder.Services.AddSingleton(new ModelBehavior { MaxToolIterationsOverride = 8 
 
 if (tierOptions.Balanced.IsConfigured || tierOptions.BalancedModels.Count > 0)
 {
-    IChatClient BuildClient(LlmTierConfig config) =>
-        new OpenAIClient(
-            new ApiKeyCredential(config.ApiKey!),
-            new OpenAIClientOptions { Endpoint = new Uri(config.Endpoint!) })
+    IChatClient BuildClient(LlmTierConfig config)
+    {
+        var clientOptions = new OpenAIClientOptions { Endpoint = new Uri(config.Endpoint!) };
+
+        // A personal Anthropic API key is rejected without this header on every request;
+        // a workspace-scoped key needs nothing extra. See AnthropicWorkspacePolicy.
+        if (AnthropicWorkspacePolicy.IsAnthropicEndpoint(config.Endpoint) &&
+            !string.IsNullOrWhiteSpace(config.WorkspaceId))
+        {
+            clientOptions.AddPolicy(new AnthropicWorkspacePolicy(config.WorkspaceId), PipelinePosition.PerCall);
+        }
+
+        return new OpenAIClient(new ApiKeyCredential(config.ApiKey!), clientOptions)
             .GetChatClient(config.ModelId!).AsIChatClient();
+    }
 
     IChatClient balancedClient;
     if (tierOptions.BalancedModels.Count > 1)

@@ -20,6 +20,7 @@ using RockBot.Skills;
 using RockBot.Tools;
 using RockBot.Tools.Mcp;
 using RockBot.Tools.Reflex;
+using RockBot.Stimulus;
 using RockBot.A2A;
 using RockBot.ServiceSearch;
 using RockBot.Subagent;
@@ -205,6 +206,17 @@ IChatClient BuildOpenAIClient(LlmTierConfig config, bool sdkRetries = true)
         Console.WriteLine("    Anthropic prompt caching: enabled (cache_control breakpoints)");
     }
 
+    // A personal Anthropic API key (as opposed to one pinned to a workspace) is rejected
+    // without this header on every request. Gated to Anthropic's own endpoint and only sent
+    // when configured, so a workspace-scoped key — which needs nothing extra — sees a
+    // byte-identical request to before this setting existed.
+    if (AnthropicWorkspacePolicy.IsAnthropicEndpoint(config.Endpoint) &&
+        !string.IsNullOrWhiteSpace(config.WorkspaceId))
+    {
+        clientOptions.AddPolicy(new AnthropicWorkspacePolicy(config.WorkspaceId), PipelinePosition.PerCall);
+        Console.WriteLine($"    Anthropic workspace: {config.WorkspaceId}");
+    }
+
     return new OpenAIClient(new ApiKeyCredential(config.ApiKey!), clientOptions)
         .GetChatClient(config.ModelId!).AsIChatClient();
 }
@@ -368,6 +380,7 @@ builder.Services.AddRockBotHost(agent =>
     agent.WithSkills();
     agent.WithKnowledgeGraph();
     agent.WithFailureClusterStore();
+    agent.WithXFactorMemory();
     agent.WithRepairTickets();
     agent.WithDreaming(opts => builder.Configuration.GetSection("Dream").Bind(opts));
     agent.WithMemoryAudit(opts => builder.Configuration.GetSection("MemoryAudit").Bind(opts));
@@ -397,6 +410,7 @@ builder.Services.AddRockBotHost(agent =>
     agent.AddWisps(opts =>
         opts.SharedVolumePath = builder.Configuration["FileSystem:BasePath"] ?? "/rockbot/shared");
     agent.AddReflexTools(opts => builder.Configuration.GetSection("Reflex").Bind(opts));
+    agent.AddStimulusDispatcher(opts => builder.Configuration.GetSection("Stimulus").Bind(opts));
     // Reflex tools join MCP's typed tool surface via a composite (design/reflex-tools.md Phase 3):
     // the host resolves exactly one ITypedToolSurface per run, so this registration — added after
     // both AddMcpToolProxy and AddReflexTools above — supersedes AddMcpToolProxy's own direct
@@ -455,12 +469,15 @@ builder.Services.AddRockBotHost(agent =>
     agent.HandleMessage<ScheduledTaskMessage, ScheduledTaskHandler>();
     agent.HandleMessage<UserMessage, UserMessageHandler>();
     agent.HandleMessage<UserFeedback, UserFeedbackHandler>();
+    agent.HandleMessage<ReflexApprovalDecision, ReflexApprovalDecisionHandler>();
     agent.HandleMessage<McpQuestionAnswer, McpQuestionAnswerHandler>();
     agent.HandleMessage<CancelSessionRequest, CancelSessionHandler>();
     agent.HandleMessage<ClearContextRequest, ClearContextHandler>();
     agent.HandleMessage<ConversationHistoryRequest, ConversationHistoryRequestHandler>();
     agent.HandleMessage<AgentInfoRequest, AgentInfoRequestHandler>();
     agent.HandleMessage<ActiveStatusRequest, ActiveStatusRequestHandler>();
+    agent.HandleMessage<DreamCycleTriggerRequest, DreamCycleTriggerRequestHandler>();
+    agent.HandleMessage<WispAnalysisTriggerRequestMessage, WispAnalysisTriggerRequestHandler>();
     agent.WithSavedResponses();
     agent.HandleMessage<SaveResponseRequest, SaveResponseRequestHandler>();
     agent.HandleMessage<ListSavedResponsesRequest, ListSavedResponsesRequestHandler>();
@@ -469,12 +486,15 @@ builder.Services.AddRockBotHost(agent =>
     agent.HandleMessage<AttachmentUploadRequest, AttachmentUploadHandler>();
     agent.SubscribeTo($"{UserProxyTopics.UserMessage}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.UserFeedback}.{agentName}");
+    agent.SubscribeTo($"{UserProxyTopics.ReflexApprovalDecision}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.McpAnswer}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.CancelSession}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.ClearContext}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.ConversationHistoryRequest}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.AgentInfoRequest}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.ActiveStatusRequest}.{agentName}");
+    agent.SubscribeTo($"{UserProxyTopics.DreamCycleTriggerRequest}.{agentName}");
+    agent.SubscribeTo($"{UserProxyTopics.WispAnalysisTriggerRequest}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.SaveResponseRequest}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.ListSavedResponsesRequest}.{agentName}");
     agent.SubscribeTo($"{UserProxyTopics.GetSavedResponseRequest}.{agentName}");

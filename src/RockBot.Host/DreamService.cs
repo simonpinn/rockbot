@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RockBot.Messaging;
 using RockBot.Tools;
+using RockBot.UserProxy;
 
 namespace RockBot.Host;
 
@@ -16,7 +17,7 @@ namespace RockBot.Host;
 /// Periodic background service that consolidates the agent's long-term memory corpus —
 /// finding duplicates, merging them into better entries, refining categories, and pruning noise.
 /// </summary>
-internal sealed class DreamService : IHostedService, IDisposable
+internal sealed class DreamService : IHostedService, IDisposable, IDreamCycleTrigger
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -58,6 +59,8 @@ internal sealed class DreamService : IHostedService, IDisposable
     private readonly IReadOnlyList<IToolSkillProvider> _toolSkillProviders;
     private readonly IReadOnlyList<IPrunableLog> _prunableLogs;
     private readonly IMemoryDeduplicator? _memoryDeduplicator;
+    private readonly IMessagePublisher? _publisher;
+    private readonly AgentIdentity? _agentIdentity;
 
     // Presence of this file stops consolidation. Resolved once: the audit writes it, and the
     // path must not move underneath a running dream cycle.
@@ -134,7 +137,9 @@ internal sealed class DreamService : IHostedService, IDisposable
         IMemoryDeduplicator? memoryDeduplicator = null,
         IOptions<MemoryAuditOptions>? memoryAuditOptions = null,
         IMcpSkillSurface? mcpSkillSurface = null,
-        IMcpToolDirectory? mcpToolDirectory = null)
+        IMcpToolDirectory? mcpToolDirectory = null,
+        IMessagePublisher? publisher = null,
+        AgentIdentity? agentIdentity = null)
     {
         _memory = memory;
         _skillStore = skillStores.FirstOrDefault();
@@ -176,6 +181,8 @@ internal sealed class DreamService : IHostedService, IDisposable
         _memoryDeduplicator = memoryDeduplicator;
         _mcpSkillSurface = mcpSkillSurface;
         _mcpToolDirectory = mcpToolDirectory;
+        _publisher = publisher;
+        _agentIdentity = agentIdentity;
         _consolidationPausePath = ResolvePath(
             Path.Combine(
                 (memoryAuditOptions?.Value.BasePath ?? MemoryAuditFiles.DefaultBasePath),
@@ -298,6 +305,78 @@ internal sealed class DreamService : IHostedService, IDisposable
         // Leaking the CTS is cheaper than handing that cycle a disposed one.
         if (cycle.IsCompleted)
             _stopping.Dispose();
+    }
+
+    public Task<DreamTriggerOutcome> TriggerFullCycleAsync(CancellationToken ct = default)
+    {
+        if (!_options.Enabled)
+            return Task.FromResult(DreamTriggerOutcome.Disabled);
+
+        lock (_cycleLock)
+        {
+            if (!_cycleTask.IsCompleted)
+                return Task.FromResult(DreamTriggerOutcome.AlreadyRunning);
+
+            // Reuses the same field StopAsync already waits on for an in-flight cycle,
+            // and the same try/catch-and-log shape the timer callback uses — this is an
+            // extra, one-off run; the cron timer's own schedule is untouched.
+            _cycleTask = ManuallyTriggeredCycleAsync();
+        }
+
+        return Task.FromResult(DreamTriggerOutcome.Started);
+    }
+
+    private async Task ManuallyTriggeredCycleAsync()
+    {
+        try
+        {
+            await DreamAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "DreamService: manually triggered dream cycle failed");
+        }
+    }
+
+    public async Task<WispAnalysisTriggerOutcome> TriggerWispAnalysisAsync(
+        WispAnalysisTriggerRequest? request = null, CancellationToken ct = default)
+    {
+        if (!_options.Enabled)
+            return new WispAnalysisTriggerOutcome(Ran: false, SkippedReason: "Dreaming is disabled.");
+
+        IScheduledTaskSlot? slot;
+        try
+        {
+            slot = await _workSerializer.TryAcquireForScheduledAsync(ct);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or OperationCanceledException)
+        {
+            return new WispAnalysisTriggerOutcome(Ran: false, SkippedReason: "Host is shutting down.");
+        }
+
+        if (slot is null)
+            return new WispAnalysisTriggerOutcome(
+                Ran: false, SkippedReason: "Agent is busy with a live conversation; try again shortly.");
+
+        try
+        {
+            var attached = await RunWispSuccessAnalysisPassAsync(request, slot.Token);
+            var validation = await RunProvisionalValidationPassAsync(slot.Token);
+
+            return new WispAnalysisTriggerOutcome(
+                Ran: true,
+                SkippedReason: null,
+                CandidatesAttached: attached,
+                ProvisionalPromoted: validation.Promoted,
+                ProvisionalFlaggedForRepair: validation.FlaggedForRepair,
+                ProvisionalRemoved: validation.RemovedFallback,
+                ProvisionalMarkedStale: validation.MarkedStale,
+                ProvisionalConsidered: validation.Considered);
+        }
+        finally
+        {
+            await slot.DisposeAsync();
+        }
     }
 
     /// <summary>
@@ -2292,18 +2371,22 @@ internal sealed class DreamService : IHostedService, IDisposable
         // Union of explicit toDelete names and all sourceNames referenced by saved skills,
         // less anything code-owned. Mirrors the exhaustive-deletion contract used for memory
         // consolidation.
-        var (toSave, allToDelete) = WithoutCodeOwnedSkills(result, protectedNames, "skill consolidation");
+        var (toSave, allToDeleteRaw) = WithoutCodeOwnedSkills(result, protectedNames, "skill consolidation");
 
         // Safety guard: refuse to delete skills when nothing is being saved in return.
         // The directive says "never delete without replacement" — enforce it in code so an
         // LLM that violates the rule cannot silently destroy the skill library.
-        if (allToDelete.Count > 0 && toSave.Count == 0)
+        if (allToDeleteRaw.Count > 0 && toSave.Count == 0)
         {
             _logger.LogWarning(
                 "DreamService: skill consolidation LLM proposed deleting {Count} skill(s) with no replacements — refusing to execute (possible LLM directive violation)",
-                allToDelete.Count);
+                allToDeleteRaw.Count);
             return;
         }
+
+        var allToDelete = ProtectResourceBearingDeletes(
+            allToDeleteRaw, toSave, all.ToDictionary(s => s.Name, s => s.Manifest, StringComparer.OrdinalIgnoreCase),
+            "skill consolidation", _logger);
 
         // Capture attached resources from sources BEFORE deletion. By default the
         // merge unions all attachments from the source skills onto the merged skill;
@@ -2495,6 +2578,54 @@ internal sealed class DreamService : IHostedService, IDisposable
             LogCodeOwnedRefusal(passName, name);
 
         return (toSave, toDelete);
+    }
+
+    /// <summary>
+    /// Refuses to delete a skill that still carries attached resources unless some
+    /// surviving <paramref name="toSave"/> entry names it in its <c>sourceNames</c> —
+    /// the only path <see cref="CaptureResourceInputsAsync"/> can ever recover those
+    /// resources through. <see cref="WithoutCodeOwnedSkills"/> unions explicit toDelete
+    /// names with every <c>sourceNames</c> entry across toSave, so a consolidation or
+    /// optimization response that deletes an old name (explicitly, or implicitly via
+    /// that union) without naming it as a source on its replacement would otherwise
+    /// destroy every wisp/script it carried while the new skill is saved with no
+    /// manifest at all — observed in practice: a rename whose directive instructs
+    /// "list the original skill name in sourceNames to trigger replacement" silently
+    /// dropped that field. Mirrors the "never delete without replacement" guard already
+    /// in <see cref="ConsolidateSkillsAsync"/>, one level more specific: here a
+    /// replacement exists, it just doesn't account for this particular source.
+    /// </summary>
+    internal static HashSet<string> ProtectResourceBearingDeletes(
+        HashSet<string> toDelete,
+        IReadOnlyList<SkillDreamEntryDto> toSave,
+        IReadOnlyDictionary<string, IReadOnlyList<SkillResource>?> manifestsByName,
+        string passName,
+        Microsoft.Extensions.Logging.ILogger logger)
+    {
+        if (toDelete.Count == 0)
+            return toDelete;
+
+        var accountedFor = new HashSet<string>(
+            toSave.SelectMany(d => d.SourceNames ?? []), StringComparer.OrdinalIgnoreCase);
+
+        var guarded = new HashSet<string>(toDelete, StringComparer.OrdinalIgnoreCase);
+        foreach (var name in toDelete)
+        {
+            if (accountedFor.Contains(name))
+                continue;
+
+            if (manifestsByName.TryGetValue(name, out var manifest) && manifest is { Count: > 0 })
+            {
+                guarded.Remove(name);
+                logger.LogWarning(
+                    "DreamService: {Pass} refused to delete '{Name}' — it carries {Count} attached " +
+                    "resource(s) and is not named as a source on any replacement; the LLM response " +
+                    "likely omitted sourceNames for it. Skill kept so its resources are not destroyed.",
+                    passName, name, manifest.Count);
+            }
+        }
+
+        return guarded;
     }
 
     /// <summary>
@@ -2703,7 +2834,17 @@ internal sealed class DreamService : IHostedService, IDisposable
         var deleted = 0;
         var saved = 0;
 
-        var (toSave, allToDelete) = WithoutCodeOwnedSkills(result, protectedNames, "skill optimization");
+        var (toSave, allToDeleteRaw) = WithoutCodeOwnedSkills(result, protectedNames, "skill optimization");
+
+        // Rewording a skill doesn't re-verify it against its MCP server; keep the baseline (#615).
+        var preDeleteSkills = await _skillStore!.ListAsync();
+        var baselineByName = preDeleteSkills
+            .ToDictionary(s => s.Name, s => s.SurfaceBaseline, StringComparer.OrdinalIgnoreCase);
+
+        var allToDelete = ProtectResourceBearingDeletes(
+            allToDeleteRaw, toSave,
+            preDeleteSkills.ToDictionary(s => s.Name, s => s.Manifest, StringComparer.OrdinalIgnoreCase),
+            "skill optimization", _logger);
 
         // Capture attachments BEFORE deletion so the improved skill carries them
         // forward. Optimize is the surgical-prose path — it rewrites content for
@@ -2719,10 +2860,6 @@ internal sealed class DreamService : IHostedService, IDisposable
             if (captured.Count > 0)
                 capturedResourcesByDto[dto.Name.Trim()] = captured;
         }
-
-        // Rewording a skill doesn't re-verify it against its MCP server; keep the baseline (#615).
-        var baselineByName = (await _skillStore!.ListAsync())
-            .ToDictionary(s => s.Name, s => s.SurfaceBaseline, StringComparer.OrdinalIgnoreCase);
 
         foreach (var name in allToDelete)
         {
@@ -5132,18 +5269,38 @@ internal sealed class DreamService : IHostedService, IDisposable
     /// Promotions land non-provisional because the dream pass operates on observed repetition;
     /// the in-session promotion path (<c>promote_skill_asset</c>) is the one that lands provisional.
     /// </summary>
-    private async Task RunWispSuccessAnalysisPassAsync(CancellationToken ct)
+    private Task RunWispSuccessAnalysisPassAsync(CancellationToken ct) =>
+        RunWispSuccessAnalysisPassAsync(request: null, ct);
+
+    /// <summary>
+    /// <paramref name="request"/> is null on every normal cron-scheduled cycle — this
+    /// overload exists so <see cref="IDreamCycleTrigger.TriggerWispAnalysisAsync"/> can
+    /// run this exact pass on demand, scoped to operator-named candidates, without
+    /// waiting for the next cycle or paying for the other ~15 unrelated passes.
+    /// </summary>
+    private async Task<int> RunWispSuccessAnalysisPassAsync(WispAnalysisTriggerRequest? request, CancellationToken ct)
     {
         if (!_options.WispSuccessAnalysisEnabled || _wispExecutionLog is null || _skillStore is null)
-            return;
+            return 0;
 
+        var attachedCount = 0;
         await RunPassAsync("wisp success analysis", async () =>
         {
-            var threshold = Math.Max(1, _options.WispSuccessFrequencyThreshold);
+            var readOnlyThreshold = Math.Max(1, _options.ReadOnlyWispSuccessFrequencyThreshold);
+            var mutatingThreshold = Math.Max(1, _options.WispSuccessFrequencyThreshold);
             var records = await _wispExecutionLog.QueryRecentAsync(
                 DateTimeOffset.UtcNow.AddDays(-7), maxResults: 1000);
 
-            if (records.Count < threshold)
+            // An explicit target may name something older or rarer than the normal
+            // window/threshold would ever surface, so the full history is only fetched
+            // when there is one to check against — the normal cycle never pays for it.
+            var allRecords = request is { HasExplicitTargets: true }
+                ? await _wispExecutionLog.QueryRecentAsync(DateTimeOffset.MinValue, maxResults: 5000)
+                : records;
+
+            // No group can clear either tier's bar if the total record count is already
+            // below the lower (ReadOnly) one, so that's the cheap pre-filter here.
+            if (records.Count < Math.Min(readOnlyThreshold, mutatingThreshold) && request is not { HasExplicitTargets: true })
             {
                 _logger.LogDebug(
                     "DreamService: wisp success analysis — only {Count} records; skipping",
@@ -5151,17 +5308,8 @@ internal sealed class DreamService : IHostedService, IDisposable
                 return;
             }
 
-            // Group by ShapeHash when present (collapses runs that differ only by
-            // description text or per-run literal values such as dates and account
-            // ids), falling back to DefinitionHash for legacy records written before
-            // the shape hash existed. Keep groups where every recorded run
-            // succeeded and the cumulative count meets the threshold. Tighter than
-            // the failure pass intentionally — we want zero false positives.
-            var groups = records
-                .Where(r => !string.IsNullOrEmpty(r.ShapeHash) || !string.IsNullOrEmpty(r.DefinitionHash))
-                .GroupBy(r => !string.IsNullOrEmpty(r.ShapeHash) ? r.ShapeHash! : r.DefinitionHash)
-                .Where(g => g.Count() >= threshold && g.All(r => r.Succeeded))
-                .ToList();
+            var groups = SelectWispSuccessCandidateGroups(
+                records, allRecords, readOnlyThreshold, mutatingThreshold, _mcpToolDirectory, request);
 
             if (groups.Count == 0)
             {
@@ -5184,7 +5332,12 @@ internal sealed class DreamService : IHostedService, IDisposable
                 {
                     foreach (var record in group.Where(r => !string.IsNullOrEmpty(r.SessionId)).OrderByDescending(r => r.Timestamp))
                     {
-                        var events = await _skillUsageStore.GetBySessionAsync(record.SessionId!, ct);
+                        // A subagent/worker-originated wisp records its WM-namespace form
+                        // ("subagent/{id}") as SessionId, but skill usage (including anything
+                        // SkillUsageInheritance copied in) is keyed by the dash form
+                        // ("subagent-{id}") — convert or this lookup always misses.
+                        var events = await _skillUsageStore.GetBySessionAsync(
+                            SkillUsageInheritance.ToSkillUsageSessionId(record.SessionId!), ct);
                         var beforeWisp = events
                             .Where(e => e.Timestamp <= record.Timestamp && existingSkillNames.Contains(e.SkillName))
                             .OrderByDescending(e => e.Timestamp)
@@ -5255,21 +5408,92 @@ internal sealed class DreamService : IHostedService, IDisposable
             foreach (var s in existingSkills.Take(40))
                 userMessage.AppendLine($"  - {s.Name}: {s.Summary}");
 
+            if (!string.IsNullOrWhiteSpace(request?.OperatorHint))
+            {
+                userMessage.AppendLine();
+                userMessage.AppendLine("Additional guidance from the operator for this run:");
+                userMessage.AppendLine(request.OperatorHint);
+            }
+
+            // A manual trigger (request is not null) always runs the LLM call — the
+            // operator asked for this right now, which overrides the "inputs unchanged
+            // since last time" heuristic the unattended cron cycle relies on.
             var result = await InvokeDreamPassAsync<WispSuccessAnalysisResultDto>(
                 "wisp success analysis",
                 _wispSuccessDirective ?? BuiltInWispSuccessDirective,
                 userMessage.ToString(),
                 ct,
-                EventWatermarkFingerprint(records.Select(r => r.Timestamp)));
+                request is null ? EventWatermarkFingerprint(records.Select(r => r.Timestamp)) : null);
             if (result is null) return;
 
             var attached = await ApplyWispSuccessPromotionsAsync(
                 _skillStore, candidates, existingSkillNames, result.Promotions, _logger, ct, _mcpToolDirectory);
+            attachedCount = attached;
 
             _logger.LogInformation(
                 "DreamService: wisp success analysis pass complete — {Attached}/{Total} promotions attached",
                 attached, result.Promotions?.Count ?? 0);
         });
+        return attachedCount;
+    }
+
+    /// <summary>
+    /// Candidate-group selection extracted so the explicit-target bypass is testable
+    /// without standing up the full DreamService + LLM stack (mirrors
+    /// <see cref="ApplyWispSuccessPromotionsAsync"/>'s own reason for being a static
+    /// helper). Groups by ShapeHash when present (collapses runs that differ only by
+    /// description text or per-run literal values such as dates and account ids),
+    /// falling back to DefinitionHash for legacy records written before the shape hash
+    /// existed. A group normally needs every recorded run to have succeeded and the
+    /// cumulative count to meet a tier-appropriate threshold — the group is classified
+    /// via <see cref="WispRiskClassifier"/> first, then compared against
+    /// <paramref name="readOnlyThreshold"/> or <paramref name="mutatingThreshold"/>
+    /// accordingly (#wisp-risk-tiered-promotion). Both are tighter than the failure
+    /// pass intentionally, since zero false positives matters more here than recall.
+    /// When <paramref name="request"/> names an explicit target (by shape hash or a
+    /// description substring), that target's group is added from
+    /// <paramref name="allRecords"/> even if it would not otherwise meet the threshold
+    /// or fall inside <paramref name="recentRecords"/>' window — but it still must have
+    /// every recorded run succeed; volume and age are what gets bypassed, not
+    /// correctness.
+    /// </summary>
+    internal static IReadOnlyList<IGrouping<string, WispExecutionRecord>> SelectWispSuccessCandidateGroups(
+        IReadOnlyList<WispExecutionRecord> recentRecords,
+        IReadOnlyList<WispExecutionRecord> allRecords,
+        int readOnlyThreshold,
+        int mutatingThreshold,
+        IMcpToolDirectory? directory,
+        WispAnalysisTriggerRequest? request)
+    {
+        var byHash = recentRecords
+            .Where(r => !string.IsNullOrEmpty(r.ShapeHash) || !string.IsNullOrEmpty(r.DefinitionHash))
+            .GroupBy(r => !string.IsNullOrEmpty(r.ShapeHash) ? r.ShapeHash! : r.DefinitionHash)
+            .Where(g =>
+            {
+                // Classify before comparing to a threshold — never the other way around, or a
+                // Mutating-shaped group that merely clears the lower ReadOnly bar could ride
+                // along into candidacy without ever being checked against the real (higher)
+                // mutating threshold (#wisp-risk-tiered-promotion).
+                var tier = WispRiskClassifier.Classify(
+                    g.Select(r => r.DefinitionBody).FirstOrDefault(b => !string.IsNullOrEmpty(b)), directory);
+                var threshold = tier == WispRiskTier.ReadOnly ? readOnlyThreshold : mutatingThreshold;
+                return g.Count() >= threshold && g.All(r => r.Succeeded);
+            })
+            .ToDictionary(g => g.Key!, g => g);
+
+        if (request is { HasExplicitTargets: true })
+        {
+            var targeted = allRecords
+                .Where(r => !string.IsNullOrEmpty(r.ShapeHash) || !string.IsNullOrEmpty(r.DefinitionHash))
+                .GroupBy(r => !string.IsNullOrEmpty(r.ShapeHash) ? r.ShapeHash! : r.DefinitionHash)
+                .Where(g => g.All(r => r.Succeeded)
+                    && request.MatchesTarget(g.Key!, g.First().Description));
+
+            foreach (var group in targeted)
+                byHash[group.Key!] = group;
+        }
+
+        return byHash.Values.ToList();
     }
 
     /// <summary>
@@ -5318,24 +5542,28 @@ internal sealed class DreamService : IHostedService, IDisposable
                 ? candidate.Description
                 : promotion.Description!;
 
-            // Pre-build the manifest entry so Provisional=false (dream-pass promotions
-            // are observed-repetition validated, not hypotheses) and DefinitionHash
-            // matches the source wisp record's hash.
-            // A wisp records the MCP tools it was proven against, so a later change to one
-            // sends it back to provisional (#647).
+            // Pre-build the manifest entry. DefinitionHash matches the source wisp record's
+            // hash. A wisp records the MCP tools it was proven against, so a later change to
+            // one sends it back to provisional (#647).
             var fingerprints = resourceType == SkillResourceType.Wisp
                 ? WispToolFingerprints.Capture(candidate.Body, mcpToolDirectory)
                 : null;
+            // Observed repetition alone is no longer enough to land live: a Mutating-shaped
+            // wisp still lands provisional, pending human approval (#wisp-risk-tiered-promotion);
+            // only a confirmed ReadOnly shape is non-provisional immediately.
+            var riskTier = WispRiskClassifier.Classify(candidate.Body, mcpToolDirectory);
+            var provisional = riskTier == WispRiskTier.Mutating;
             var entry = new SkillResource(
                 promotion.Filename!, resourceType, description,
-                Provisional: false,
+                Provisional: provisional,
                 CreatedAt: DateTimeOffset.UtcNow,
                 VerifyHint: null,
                 DefinitionHash: candidate.DefinitionHash,
-                ToolFingerprints: fingerprints);
+                ToolFingerprints: fingerprints,
+                RiskTier: riskTier);
             var input = new SkillResourceInput(
                 promotion.Filename!, resourceType, description, candidate.Body,
-                Provisional: false, ToolFingerprints: fingerprints);
+                Provisional: provisional, ToolFingerprints: fingerprints);
 
             var ok = await skillStore.AttachResourceAsync(promotion.TargetSkill!, input, entry);
             if (ok)
@@ -5520,11 +5748,12 @@ internal sealed class DreamService : IHostedService, IDisposable
         };
     }
 
-    private async Task RunProvisionalValidationPassAsync(CancellationToken ct)
+    private async Task<ProvisionalValidationOutcome> RunProvisionalValidationPassAsync(CancellationToken ct)
     {
         if (!_options.ProvisionalValidationEnabled || _skillStore is null || _wispExecutionLog is null)
-            return;
+            return new ProvisionalValidationOutcome(0, 0, 0, 0, 0);
 
+        var outcome = new ProvisionalValidationOutcome(0, 0, 0, 0, 0);
         await RunPassAsync("provisional resource validation", async () =>
         {
             var skills = await _skillStore.ListAsync();
@@ -5571,16 +5800,65 @@ internal sealed class DreamService : IHostedService, IDisposable
                         skillName, resource.Filename, since, ct);
                 }
 
+                // Never trust the stored RiskTier stamp for a wisp: some paths (repair attach,
+                // subagent promote, legacy entries) may have left it null or stale relative to
+                // the body actually on disk. Reclassify from the current body and gate on that
+                // (wisp-risk-tiered-promotion). Non-wisp resources aren't reflexes and keep the
+                // existing tier-less behaviour.
+                string? wispBody = null;
+                var effectiveTier = resource.RiskTier;
+                if (resource.Type == SkillResourceType.Wisp)
+                {
+                    wispBody = await _skillStore.GetResourceAsync(skillName, resource.Filename);
+                    effectiveTier = WispRiskClassifier.Classify(wispBody, _mcpToolDirectory);
+                }
+
+                // ReadOnly validates on the lower bar; Mutating (and tier-less non-wisp resources)
+                // keep the existing, higher one (wisp-risk-tiered-promotion Phase 4).
+                var successThreshold = effectiveTier == WispRiskTier.ReadOnly
+                    ? _options.ReadOnlyProvisionalSuccessThreshold
+                    : _options.ProvisionalSuccessThreshold;
+
                 var decision = DecideProvisionalAction(
                     resource, wispRecords, checkouts, now,
-                    successThreshold: _options.ProvisionalSuccessThreshold,
+                    successThreshold: successThreshold,
                     failureThreshold: _options.ProvisionalFailureThreshold,
                     staleAfter: _options.ProvisionalStaleAfter);
 
                 switch (decision.Action)
                 {
                     case ProvisionalAction.Promote:
-                        var promotedEntry = (await RestampPromotedWispAsync(skillName, resource)) with { Provisional = false };
+                        if (effectiveTier == WispRiskTier.Mutating)
+                        {
+                            // Known gap: the request is broadcast only on this transition, so a
+                            // lost broadcast (e.g. Blazor restart) leaves the candidate pending
+                            // with no UI card until a follow-up adds recovery.
+                            if (resource.AwaitingApproval)
+                                break; // already surfaced, nothing changes until a human acts (Task 8)
+
+                            // Re-stamp fingerprints before parking it, as the ReadOnly branch does,
+                            // so the drift pass doesn't bounce a pending candidate back every cycle.
+                            var awaiting = (await RestampPromotedWispAsync(skillName, resource)) with
+                            {
+                                AwaitingApproval = true,
+                                RiskTier = effectiveTier,
+                            };
+                            if (await _skillStore.UpdateResourceMetadataAsync(skillName, awaiting))
+                            {
+                                _logger.LogInformation(
+                                    "DreamService: '{File}' on '{Skill}' cleared validation but is Mutating-tier — awaiting human approval",
+                                    resource.Filename, skillName);
+                                await PublishApprovalRequestedAsync(skillName, awaiting, wispBody, decision.SuccessCount, ct);
+                            }
+                            break;
+                        }
+
+                        var promotedEntry = (await RestampPromotedWispAsync(skillName, resource)) with
+                        {
+                            Provisional = false,
+                            RiskTier = effectiveTier,
+                            AwaitingApproval = false,
+                        };
                         if (await _skillStore.UpdateResourceMetadataAsync(skillName, promotedEntry))
                         {
                             promoted++;
@@ -5647,7 +5925,39 @@ internal sealed class DreamService : IHostedService, IDisposable
             _logger.LogInformation(
                 "DreamService: provisional validation pass complete — {Promoted} promoted, {FlaggedForRepair} flagged for repair, {RemovedFallback} removed directly (repair loop unavailable), {Stale} marked stale ({Total} considered)",
                 promoted, flaggedForRepair, removedFallback, staled, provisional.Count);
+
+            outcome = new ProvisionalValidationOutcome(promoted, flaggedForRepair, removedFallback, staled, provisional.Count);
         });
+        return outcome;
+    }
+
+    internal sealed record ProvisionalValidationOutcome(
+        int Promoted, int FlaggedForRepair, int RemovedFallback, int MarkedStale, int Considered);
+
+    /// <summary>
+    /// Best-effort publish of a <see cref="ReflexApprovalRequestedEvent"/> for the Reflex
+    /// Activity panel's "Awaiting approval" section (<c>design/wisp-risk-tiered-promotion.md</c>
+    /// Phase 5) — a bus outage here must never fail the dream cycle, matching the try/catch
+    /// convention <c>ReflexExecutor</c>'s own reflex-fired publish already uses. No-op when
+    /// either dependency wasn't wired (e.g. in tests, or a host that hasn't opted into the
+    /// message bus).
+    /// </summary>
+    private async Task PublishApprovalRequestedAsync(
+        string skillName, SkillResource resource, string? definitionBody, int successCount, CancellationToken ct)
+    {
+        if (_publisher is null || _agentIdentity is null) return;
+        try
+        {
+            var evt = new ReflexApprovalRequestedEvent(
+                skillName, resource.Filename, resource.Description, successCount, DateTimeOffset.UtcNow,
+                StepSummaries: WispRiskClassifier.SummarizeSteps(definitionBody));
+            var envelope = evt.ToEnvelope<ReflexApprovalRequestedEvent>(source: _agentIdentity.Name);
+            await _publisher.PublishAsync($"{UserProxyTopics.ReflexApprovalRequested}.{_agentIdentity.Name}", envelope, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to publish reflex approval request for {Skill}/{File}", skillName, resource.Filename);
+        }
     }
 
     /// <summary>
@@ -6755,7 +7065,15 @@ internal sealed class DreamService : IHostedService, IDisposable
                 continue;
 
             var src = await _skillStore.GetAsync(name);
-            if (src?.Manifest is not { Count: > 0 } manifest)
+            if (src is null)
+            {
+                _logger.LogWarning(
+                    "DreamService: capture source '{Name}' not found — sourceNames likely doesn't " +
+                    "match its stored name exactly; any resources it carries will not be preserved",
+                    name);
+                continue;
+            }
+            if (src.Manifest is not { Count: > 0 } manifest)
                 continue;
 
             foreach (var entry in manifest)
@@ -6778,7 +7096,8 @@ internal sealed class DreamService : IHostedService, IDisposable
                     entry.Filename, entry.Type, entry.Description, body,
                     Provisional: entry.Provisional,
                     VerifyHint: entry.VerifyHint,
-                    ToolFingerprints: entry.ToolFingerprints));
+                    ToolFingerprints: entry.ToolFingerprints,
+                    DefinitionHash: entry.DefinitionHash));
             }
         }
 
@@ -7057,7 +7376,7 @@ internal sealed class DreamService : IHostedService, IDisposable
         List<string>? ToDelete,
         List<SkillDreamEntryDto>? ToSave);
 
-    private sealed record SkillDreamEntryDto(
+    internal sealed record SkillDreamEntryDto(
         string Name,
         string? Summary,
         string Content,
@@ -8152,6 +8471,15 @@ internal sealed class DreamService : IHostedService, IDisposable
                 attempt line for this exact pattern already shows a ticket that reached
                 "Escalated" — i.e. retraining was already tried and failed. Never
                 propose delete as a first response to failure.
+          - XFactorMemory: down-weight an x-factor's current salience
+            ({channel, value, op, factor?}). Triggered by clusters where
+            server="x-factor" — there, `tool` is the channel and `errorClass` is the
+            value. One op: "down-weight" (optional `factor`, a multiplier applied to
+            the current salience; omit to use the configured default). Use this when
+            the cluster's evidence shows thought repeatedly questioning or wavering on
+            an instinct/reflex tied to this x-factor — a sign its current salience is
+            costing more than it protects. There is no "attach"/"delete" for this
+            target: an x-factor memory is never removed outright, only revised.
 
         Every ticket MUST include a verify shape — a tool call that, when it
         succeeds, proves the cluster has been resolved.
@@ -8182,13 +8510,19 @@ internal sealed class DreamService : IHostedService, IDisposable
           verify that fails on a deleted resource gets auto-reverted, undoing
           the deletion — always pick a verify that is unrelated to the removed
           resource and will reliably succeed.
+        - If the target is XFactorMemory, the same reasoning applies as
+          SkillResource above: no tool call proves a down-weight "worked"
+          immediately — the gated pattern has to go unused or stop misfiring
+          over subsequent turns, which the next evidence cycle will show. Pick
+          any cheap, reliably-succeeding verify call unrelated to the gated
+          channel/value.
 
         Output strict JSON in this shape:
         {
           "proposals": [
             {
               "patternKey": "<server>|<tool>|<errorClass>",
-              "target": "SkillBody|WorkingMemoryEvict|ToolDefaultRegister|PromptBuilderHint|SkillResource",
+              "target": "SkillBody|WorkingMemoryEvict|ToolDefaultRegister|PromptBuilderHint|SkillResource|XFactorMemory",
               "change": { ... target-specific ... },
               "verify": {
                 "server": "...",

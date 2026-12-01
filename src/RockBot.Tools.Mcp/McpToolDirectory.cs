@@ -15,10 +15,13 @@ internal sealed class McpToolDirectory(McpWrapperCatalog catalog, McpServerIndex
 
         if (string.IsNullOrWhiteSpace(serverName))
         {
-            return catalog.TryGet(tool, out var byName)
-                ? new McpToolEntry(byName.ServerName, byName.ToolName, McpWrapperCatalog.RegistrationFor(byName),
-                    FingerprintOf(index.TryGet(byName.ServerName), byName.ToolName) ?? byName.Fingerprint)
-                : null;
+            if (!catalog.TryGet(tool, out var byName))
+                return null;
+
+            var byNameSummary = index.TryGet(byName.ServerName);
+            var (byNameReadOnly, byNameDestructive) = HintOf(byNameSummary, byName.ToolName);
+            return new McpToolEntry(byName.ServerName, byName.ToolName, McpWrapperCatalog.RegistrationFor(byName),
+                FingerprintOf(byNameSummary, byName.ToolName) ?? byName.Fingerprint, byNameReadOnly, byNameDestructive);
         }
 
         var summary = index.TryGet(serverName);
@@ -27,8 +30,9 @@ internal sealed class McpToolDirectory(McpWrapperCatalog catalog, McpServerIndex
                       ?? wrappers.FirstOrDefault(w => string.Equals(w.ToolName, tool, StringComparison.OrdinalIgnoreCase));
         if (wrapper is not null)
         {
+            var (wrapperReadOnly, wrapperDestructive) = HintOf(summary, wrapper.ToolName);
             return new McpToolEntry(wrapper.ServerName, wrapper.ToolName, McpWrapperCatalog.RegistrationFor(wrapper),
-                FingerprintOf(summary, wrapper.ToolName) ?? wrapper.Fingerprint);
+                FingerprintOf(summary, wrapper.ToolName) ?? wrapper.Fingerprint, wrapperReadOnly, wrapperDestructive);
         }
 
         // No wrapper: still a real tool if the index lists it, reachable through mcp_invoke_tool.
@@ -37,9 +41,11 @@ internal sealed class McpToolDirectory(McpWrapperCatalog catalog, McpServerIndex
 
         var toolName = summary.ToolNames.FirstOrDefault(n => string.Equals(n, tool, StringComparison.Ordinal))
                        ?? summary.ToolNames.FirstOrDefault(n => string.Equals(n, tool, StringComparison.OrdinalIgnoreCase));
-        return toolName is null
-            ? null
-            : new McpToolEntry(summary.ServerName, toolName, null, FingerprintOf(summary, toolName));
+        if (toolName is null)
+            return null;
+
+        var (readOnly, destructive) = HintOf(summary, toolName);
+        return new McpToolEntry(summary.ServerName, toolName, null, FingerprintOf(summary, toolName), readOnly, destructive);
     }
 
     public IReadOnlyList<McpToolEntry> ForServer(string serverName)
@@ -47,8 +53,12 @@ internal sealed class McpToolDirectory(McpWrapperCatalog catalog, McpServerIndex
         var summary = index.TryGet(serverName);
         return catalog.WrappersFor(serverName)
             .OrderBy(w => w.ToolName, StringComparer.Ordinal)
-            .Select(w => new McpToolEntry(w.ServerName, w.ToolName, McpWrapperCatalog.RegistrationFor(w),
-                FingerprintOf(summary, w.ToolName) ?? w.Fingerprint))
+            .Select(w =>
+            {
+                var (readOnly, destructive) = HintOf(summary, w.ToolName);
+                return new McpToolEntry(w.ServerName, w.ToolName, McpWrapperCatalog.RegistrationFor(w),
+                    FingerprintOf(summary, w.ToolName) ?? w.Fingerprint, readOnly, destructive);
+            })
             .ToList();
     }
 
@@ -57,4 +67,14 @@ internal sealed class McpToolDirectory(McpWrapperCatalog catalog, McpServerIndex
 
     private static string? FingerprintOf(McpServerSummary? summary, string toolName) =>
         summary is not null && summary.ToolFingerprints.TryGetValue(toolName, out var fp) ? fp : null;
+
+    private static (bool? ReadOnly, bool? Destructive) HintOf(McpServerSummary? summary, string toolName)
+    {
+        if (summary is null)
+            return (null, null);
+
+        var readOnly = summary.ToolReadOnlyHints.TryGetValue(toolName, out var ro) ? ro : (bool?)null;
+        var destructive = summary.ToolDestructiveHints.TryGetValue(toolName, out var d) ? d : (bool?)null;
+        return (readOnly, destructive);
+    }
 }

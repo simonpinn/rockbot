@@ -330,7 +330,12 @@ public sealed class SkillTools
             CreatedAt: DateTimeOffset.UtcNow,
             VerifyHint: verifyHint,
             DefinitionHash: ComputeContentHash(content),
-            ToolFingerprints: fingerprints);
+            ToolFingerprints: fingerprints,
+            // Stamp the risk tier so a Mutating asset is held for human approval rather than
+            // validating purely statistically (#wisp-risk-tiered-promotion).
+            RiskTier: type == SkillResourceType.Wisp
+                ? WispRiskClassifier.Classify(content, _mcpToolDirectory)
+                : null);
 
         var attached = await _skillStore.AttachResourceAsync(skillName, input, entry);
         if (!attached)

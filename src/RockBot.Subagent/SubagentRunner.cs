@@ -43,7 +43,8 @@ internal sealed class SubagentRunner(
     IMcpToolDirectory? mcpToolDirectory = null,
     IEnumerable<ISessionEndListener>? sessionEndListeners = null,
     ISessionWorkRegistry? sessionWorkRegistry = null,
-    IOptions<SubagentOptions>? subagentOptions = null)
+    IOptions<SubagentOptions>? subagentOptions = null,
+    IFailureClusterStore? failureClusterStore = null)
 {
     /// <summary>
     /// The completion-evaluator triggers a subagent's own loop runs on (#686): claims of work it
@@ -90,6 +91,14 @@ internal sealed class SubagentRunner(
         logger.LogInformation(
             "Subagent {TaskId} starting (session {SessionId}) tier={Tier} (score={Score:F3}) rule={Rule}",
             taskId, subagentSessionId, tier, classification.ComplexityScore, classification.Rule);
+
+        // The orchestrator usually looked the invoking skill up itself and just delegates
+        // execution here — this subagent's own session would otherwise never record one,
+        // leaving DreamService's wisp-success-analysis pass unable to attribute anything
+        // this subagent runs (e.g. via spawn_wisps) to a promotion target, no matter how
+        // often it recurs. See SkillUsageInheritance and design/known-issues.md.
+        await SkillUsageInheritance.InheritFromPrimarySessionAsync(
+            skillUsageStore, primarySessionId, subagentSessionId, ct);
 
         var subagentNamespace = $"subagent/{taskId}";
         var whiteboardCategory = $"subagent-whiteboards/{taskId}";
@@ -278,6 +287,8 @@ internal sealed class SubagentRunner(
                 completionEvalTriggers: SelfCheckTriggers);
             finalOutput = ResponseSanitizer.StripTrailingOffers(finalOutput);
             isSuccess = true;
+            await XFactorEvidenceRecorder.RecordIfWaveringAsync(
+                diagnostics, failureClusterStore, subagentSessionId, DateTimeOffset.UtcNow, ct, logger);
             subagentActivity?.SetStatus(ActivityStatusCode.Ok);
         }
         catch (OperationCanceledException)

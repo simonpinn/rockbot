@@ -14,7 +14,17 @@ namespace RockBot.Tools;
 /// The bridge's fingerprint of the tool (name, description, canonical input schema), or <c>null</c>
 /// when unknown.
 /// </param>
-public sealed record McpToolEntry(string ServerName, string ToolName, ToolRegistration? Wrapper, string? Fingerprint);
+/// <param name="ReadOnlyHint">
+/// The MCP server's <c>readOnlyHint</c> annotation for the tool, or <c>null</c> when the server
+/// didn't declare it (unknown, not false).
+/// </param>
+/// <param name="DestructiveHint">
+/// The MCP server's <c>destructiveHint</c> annotation for the tool, or <c>null</c> when the server
+/// didn't declare it (unknown, not false).
+/// </param>
+public sealed record McpToolEntry(
+    string ServerName, string ToolName, ToolRegistration? Wrapper, string? Fingerprint,
+    bool? ReadOnlyHint = null, bool? DestructiveHint = null);
 
 /// <summary>
 /// Looks up downstream MCP tools and their typed wrappers for code that can't reference the MCP

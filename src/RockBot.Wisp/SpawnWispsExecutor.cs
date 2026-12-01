@@ -298,7 +298,9 @@ internal sealed class SpawnWispsExecutor(
                 DefinitionHash: record.ShapeHash);
             // The MCP tools it was proven against, so a later change to one flags it (#647).
             var fingerprints = WispToolFingerprints.Capture(record.DefinitionBody, mcpToolDirectory);
-            entry = entry with { ToolFingerprints = fingerprints };
+            // Read-only vs mutating, computed once at capture time (wisp-risk-tiered-promotion).
+            var riskTier = WispRiskClassifier.Classify(record.DefinitionBody, mcpToolDirectory);
+            entry = entry with { ToolFingerprints = fingerprints, RiskTier = riskTier };
             var input = new SkillResourceInput(
                 filename, SkillResourceType.Wisp, description, record.DefinitionBody!,
                 Provisional: true, ToolFingerprints: fingerprints);

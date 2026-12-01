@@ -657,7 +657,7 @@ public sealed class McpBridgeService : IHostedService, IAsyncDisposable
 
                 var (prompts, promptsKnown) = await ListPromptsAsync(name, newClient, previous, ct);
                 var resourceLists = await ListResourcesAsync(name, newClient, previous, ct);
-                var (fingerprint, toolFingerprints) = ComputeFingerprints(
+                var (fingerprint, toolFingerprints, toolReadOnlyHints, toolDestructiveHints) = ComputeFingerprints(
                     filteredTools, prompts, resourceLists, promptsKnown && resourceLists.Known);
 
                 var serverInfo = newClient.ServerInfo;
@@ -687,6 +687,8 @@ public sealed class McpBridgeService : IHostedService, IAsyncDisposable
                     ServerId = config.Id,
                     Fingerprint = fingerprint,
                     ToolFingerprints = toolFingerprints,
+                    ToolReadOnlyHints = toolReadOnlyHints,
+                    ToolDestructiveHints = toolDestructiveHints,
                     Version = metadata.Version,
                     IdentityHash = config.IdentityHash(),
                     Handback = IsHandbackServer(config) && IsJuly2026OrLater(newClient.NegotiatedProtocolVersion)
@@ -1042,16 +1044,29 @@ public sealed class McpBridgeService : IHostedService, IAsyncDisposable
         tool.JsonSchema.ValueKind != JsonValueKind.Undefined ? tool.JsonSchema.GetRawText() : null;
 
     /// <summary>
-    /// The server fingerprint (null when the prompt or resource lists couldn't be read) and
-    /// per-tool fingerprints for a surface.
+    /// The server fingerprint (null when the prompt or resource lists couldn't be read),
+    /// per-tool fingerprints, and per-tool read-only/destructive hints for a surface. A tool is
+    /// present in a hints dictionary only when the MCP SDK reported that hint (unknown isn't false).
     /// </summary>
-    private static (string? Server, Dictionary<string, string> Tools) ComputeFingerprints(
+    private static (string? Server, Dictionary<string, string> Tools, Dictionary<string, bool> ReadOnlyHints,
+        Dictionary<string, bool> DestructiveHints) ComputeFingerprints(
         IReadOnlyList<McpClientTool> tools, IReadOnlyList<McpClientPrompt> prompts,
         ResourceLists resources, bool surfaceKnown)
     {
         var toolFingerprints = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var tool in tools)
             toolFingerprints.TryAdd(tool.Name, McpSurfaceFingerprint.Tool(tool.Name, tool.Description, RawSchema(tool)));
+
+        var readOnlyHints = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var destructiveHints = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var tool in tools)
+        {
+            var annotations = tool.ProtocolTool?.Annotations;
+            if (annotations?.ReadOnlyHint is { } readOnlyHint)
+                readOnlyHints.TryAdd(tool.Name, readOnlyHint);
+            if (annotations?.DestructiveHint is { } destructiveHint)
+                destructiveHints.TryAdd(tool.Name, destructiveHint);
+        }
 
         var server = surfaceKnown
             ? McpSurfaceFingerprint.Server(
@@ -1060,7 +1075,7 @@ public sealed class McpBridgeService : IHostedService, IAsyncDisposable
                 resources.Definitions())
             : null;
 
-        return (server, toolFingerprints);
+        return (server, toolFingerprints, readOnlyHints, destructiveHints);
     }
 
     /// <summary>
@@ -1163,7 +1178,7 @@ public sealed class McpBridgeService : IHostedService, IAsyncDisposable
 
         var (prompts, promptsKnown) = await ListPromptsAsync(name, current.Client, current, ct);
         var resourceLists = await ListResourcesAsync(name, current.Client, current, ct);
-        var (fingerprint, toolFingerprints) = ComputeFingerprints(
+        var (fingerprint, toolFingerprints, toolReadOnlyHints, toolDestructiveHints) = ComputeFingerprints(
             tools, prompts, resourceLists, promptsKnown && resourceLists.Known);
         _lastSurfaceCheck[name] = DateTimeOffset.UtcNow;
 
@@ -1178,6 +1193,8 @@ public sealed class McpBridgeService : IHostedService, IAsyncDisposable
             ServerId = current.Config.Id,
             Fingerprint = fingerprint,
             ToolFingerprints = toolFingerprints,
+            ToolReadOnlyHints = toolReadOnlyHints,
+            ToolDestructiveHints = toolDestructiveHints,
             Version = current.Metadata.Version,
             IdentityHash = current.Config.IdentityHash()
         };

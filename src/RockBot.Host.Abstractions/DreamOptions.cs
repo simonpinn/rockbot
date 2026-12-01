@@ -612,6 +612,14 @@ public sealed class DreamOptions
     public int WispSuccessFrequencyThreshold { get; set; } = 3;
 
     /// <summary>
+    /// Minimum successful executions of the same definition hash required before the success pass
+    /// considers a confirmed-read-only wisp shape (see WispRiskClassifier) a promotion candidate.
+    /// Deliberately lower than WispSuccessFrequencyThreshold (the mutating-tier bar) — see
+    /// design/wisp-risk-tiered-promotion.md.
+    /// </summary>
+    public int ReadOnlyWispSuccessFrequencyThreshold { get; set; } = 1;
+
+    /// <summary>
     /// Whether the provisional skill-resource validation/demotion pass is enabled.
     /// Reads recent wisp records and resource checkouts, then flips provisional
     /// resources to non-provisional after repeated success or removes them after
@@ -627,6 +635,15 @@ public sealed class DreamOptions
     /// non-wisp resources, which use access as a soft signal.)
     /// </summary>
     public int ProvisionalSuccessThreshold { get; set; } = 3;
+
+    /// <summary>
+    /// Distinct-session successful executions required to flip a provisional confirmed-read-only
+    /// wisp resource (see <c>WispRiskTier.ReadOnly</c>) to non-provisional. Deliberately lower
+    /// than <see cref="ProvisionalSuccessThreshold"/> (the mutating-tier/legacy bar) — the worst
+    /// case for a read-only tier is a stale read, not an unreviewed side effect. See
+    /// design/wisp-risk-tiered-promotion.md.
+    /// </summary>
+    public int ReadOnlyProvisionalSuccessThreshold { get; set; } = 1;
 
     /// <summary>
     /// Number of consecutive recent failures of a provisional wisp resource that

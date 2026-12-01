@@ -53,6 +53,106 @@ public class McpToolDirectoryTests
         return (new McpToolDirectory(catalog, index), index);
     }
 
+    /// <summary>
+    /// Builds a directory for one server given its summary and the tool definitions the bridge
+    /// would report for it. Passing a tool definition for every name in <paramref name="summary"/>'s
+    /// <c>ToolNames</c> gets it a typed wrapper (Pinned mode); leaving a name out of
+    /// <paramref name="serverTools"/> keeps it wrapper-less, same as the length-limit case above.
+    /// </summary>
+    private static async Task<McpToolDirectory> BuildDirectoryAsync(
+        McpServerSummary summary, IReadOnlyList<McpToolDefinition> serverTools)
+    {
+        var cache = ToolSchemaCache.WithPrompts((server, _) => Task.FromResult(
+            string.Equals(server, summary.ServerName, StringComparison.OrdinalIgnoreCase)
+                ? new McpServerSurface(serverTools, [])
+                : null));
+        var identity = new AgentIdentity("test-agent");
+        var publisher = new TrackingPublisher();
+        var proxy = new McpToolProxy(publisher, new StubSubscriber(), identity, NullLogger<McpToolProxy>.Instance);
+        var index = new McpServerIndex();
+        var management = new McpManagementExecutor(index, proxy, publisher, new StubSubscriber(), identity,
+            NullLogger<McpManagementExecutor>.Instance);
+        var catalog = new McpWrapperCatalog(new ToolRegistry(), cache, management,
+            Options.Create(new McpToolSurfaceOptions { WrapperMode = McpWrapperMode.Pinned }),
+            NullLogger<McpWrapperCatalog>.Instance);
+
+        var indexed = new McpServersIndexed { Servers = [summary] };
+        index.Apply(indexed);
+        await catalog.ApplyAsync(indexed, CancellationToken.None);
+
+        return new McpToolDirectory(catalog, index);
+    }
+
+    [TestMethod]
+    public async Task Resolve_ToolWithReadOnlyHint_CarriesItThrough()
+    {
+        var directory = await BuildDirectoryAsync(new McpServerSummary
+        {
+            ServerName = "trello",
+            ToolNames = ["list_cards"],
+            ToolFingerprints = new() { ["list_cards"] = "fp1" },
+            ToolReadOnlyHints = new() { ["list_cards"] = true },
+            ToolDestructiveHints = new() { ["list_cards"] = false },
+        }, [new McpToolDefinition { Name = "list_cards", Description = "Lists cards." }]);
+
+        var entry = directory.Resolve("trello", "list_cards");
+
+        Assert.AreEqual(true, entry?.ReadOnlyHint);
+        Assert.AreEqual(false, entry?.DestructiveHint);
+    }
+
+    [TestMethod]
+    public async Task Resolve_ToolWithNoDeclaredHints_ResolvesNullNotFalse()
+    {
+        var directory = await BuildDirectoryAsync(new McpServerSummary
+        {
+            ServerName = "trello",
+            ToolNames = ["mystery_tool"],
+        }, [new McpToolDefinition { Name = "mystery_tool", Description = "Unknown." }]);
+
+        var entry = directory.Resolve("trello", "mystery_tool");
+
+        Assert.IsNull(entry?.ReadOnlyHint);
+        Assert.IsNull(entry?.DestructiveHint);
+    }
+
+    [TestMethod]
+    public async Task Resolve_NoServerName_TypedNameLookupCarriesHintsThrough()
+    {
+        // The no-serverName branch (McpToolDirectory.cs's catalog.TryGet(tool, ...) path) — must
+        // resolve via the typed wrapper's own server/tool, not just the serverName-given path.
+        var directory = await BuildDirectoryAsync(new McpServerSummary
+        {
+            ServerName = "trello",
+            ToolNames = ["list_cards"],
+            ToolReadOnlyHints = new() { ["list_cards"] = true },
+            ToolDestructiveHints = new() { ["list_cards"] = false },
+        }, [new McpToolDefinition { Name = "list_cards", Description = "Lists cards." }]);
+
+        var entry = directory.Resolve(serverName: null, "trello__list_cards");
+
+        Assert.AreEqual(true, entry?.ReadOnlyHint);
+        Assert.AreEqual(false, entry?.DestructiveHint);
+    }
+
+    [TestMethod]
+    public async Task Resolve_ServerNameGivenButNoWrapper_UntypedFallbackCarriesHintsThrough()
+    {
+        // The untyped-fallback branch — a tool with no typed wrapper, resolved only via the
+        // server summary's own ToolNames list, not through McpWrapperCatalog at all.
+        var directory = await BuildDirectoryAsync(new McpServerSummary
+        {
+            ServerName = "trello",
+            ToolNames = ["unwrapped_tool"],
+            ToolReadOnlyHints = new() { ["unwrapped_tool"] = true },
+        }, []); // deliberately no matching wrapper registered in the catalog
+
+        var entry = directory.Resolve("trello", "unwrapped_tool");
+
+        Assert.AreEqual(true, entry?.ReadOnlyHint);
+        Assert.IsNull(entry?.Wrapper);
+    }
+
     [TestMethod]
     public async Task Resolves_ByServerAndTool_InPinnedMode_WhereTheRegistryHasNoWrapper()
     {

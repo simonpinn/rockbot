@@ -37,6 +37,23 @@ namespace RockBot.Host;
 /// with the live tools and sends the wisp back to provisional when one moved. Null for other
 /// resource types, for wisps captured before this field existed, and when no tool resolved.
 /// </param>
+/// <param name="RiskTier">
+/// For Wisp resources: whether every step resolves to a confirmed read-only, non-destructive
+/// MCP tool (<see cref="RockBot.Tools.WispRiskClassifier"/>), computed once at capture time. Null for
+/// non-wisp resources and for wisp resources captured before this field existed — every
+/// downstream check treats null the same as Mutating, the safe default.
+/// </param>
+/// <param name="AwaitingApproval">
+/// Set when a Mutating-tier wisp resource has cleared the normal statistical validation bar
+/// but is withheld from going live pending an explicit human decision. The validation pass
+/// decides the tier by reclassifying the wisp's current body, so a null or stale
+/// <c>RiskTier</c> stamp can't bypass this gate. See design/wisp-risk-tiered-promotion.md.
+/// </param>
+/// <param name="PromotedBy">
+/// How this resource earned trust outside the normal statistical count, or null when it
+/// validated the ordinary way. Set to "human-approval" when a Mutating-tier candidate is
+/// approved through the Reflex Activity panel. See design/wisp-risk-tiered-promotion.md.
+/// </param>
 public sealed record SkillResource(
     string Filename,
     SkillResourceType Type,
@@ -45,4 +62,7 @@ public sealed record SkillResource(
     DateTimeOffset? CreatedAt = null,
     string? VerifyHint = null,
     string? DefinitionHash = null,
-    IReadOnlyDictionary<string, string>? ToolFingerprints = null);
+    IReadOnlyDictionary<string, string>? ToolFingerprints = null,
+    RockBot.Tools.WispRiskTier? RiskTier = null,
+    bool AwaitingApproval = false,
+    string? PromotedBy = null);
