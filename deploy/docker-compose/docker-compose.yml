@@ -135,18 +135,26 @@ services:
       # A tier with only a ModelId doesn't inherit Balanced's endpoint/key, so setting
       # LLM_LOW/HIGH_MODEL_ID alone would crash the agent at startup. With no ModelId a
       # tier still falls back to Balanced, so these are harmless when unset.
-      LLM__Low__Endpoint: ${LLM_ENDPOINT:-}
-      LLM__Low__ApiKey: ${LLM_API_KEY:-}
-      LLM__High__Endpoint: ${LLM_ENDPOINT:-}
-      LLM__High__ApiKey: ${LLM_API_KEY:-}
+      # Low and High can each run against a different provider entirely (e.g. a local Ollama
+      # server, or Anthropic directly) via LLM_LOW_ENDPOINT/LLM_LOW_API_KEY and
+      # LLM_HIGH_ENDPOINT/LLM_HIGH_API_KEY; unset, each falls back to the shared Balanced ones.
+      LLM__Low__Endpoint: ${LLM_LOW_ENDPOINT:-${LLM_ENDPOINT:-}}
+      LLM__Low__ApiKey: ${LLM_LOW_API_KEY:-${LLM_API_KEY:-}}
+      LLM__High__Endpoint: ${LLM_HIGH_ENDPOINT:-${LLM_ENDPOINT:-}}
+      LLM__High__ApiKey: ${LLM_HIGH_API_KEY:-${LLM_API_KEY:-}}
+      # Only needed when a tier's ApiKey is a personal Anthropic key rather than one pinned
+      # to a workspace — see AnthropicWorkspacePolicy. Harmless to leave unset otherwise.
+      LLM__Balanced__WorkspaceId: ${LLM_WORKSPACE_ID:-}
+      LLM__Low__WorkspaceId: ${LLM_LOW_WORKSPACE_ID:-${LLM_WORKSPACE_ID:-}}
+      LLM__High__WorkspaceId: ${LLM_HIGH_WORKSPACE_ID:-${LLM_WORKSPACE_ID:-}}
       # -- Web search --
       WebTools__ApiKey: ${BRAVE_API_KEY:-}
       # -- Embedding (optional — enables hybrid vector search) --
       # When set, memory/skills/working memory use cosine similarity alongside BM25.
       # Falls back to BM25-only when not configured — no functionality is lost.
-      # Embedding__Endpoint: ${EMBEDDING_ENDPOINT:-}
-      # Embedding__Model: ${EMBEDDING_MODEL:-}
-      # Embedding__ApiKey: ${EMBEDDING_API_KEY:-}
+      Embedding__Endpoint: ${EMBEDDING_ENDPOINT:-}
+      Embedding__Model: ${EMBEDDING_MODEL:-}
+      Embedding__ApiKey: ${EMBEDDING_API_KEY:-}
       # -- Agent data paths --
       AgentProfile__BasePath: /data/agent
       Memory__BasePath: /data/agent/memory
@@ -350,11 +358,14 @@ services:
       LLM__Balanced__Endpoint: ${LLM_ENDPOINT:-}
       LLM__Balanced__ApiKey: ${LLM_API_KEY:-}
       LLM__Balanced__ModelId: ${LLM_MODEL_ID:-anthropic/claude-haiku-5.5}
-      # The High tier (the council's synthesis) needs its own endpoint and key; it does not
-      # inherit Balanced's. Falls back to the Balanced model when LLM_HIGH_MODEL_ID is unset.
-      LLM__High__Endpoint: ${LLM_ENDPOINT:-}
-      LLM__High__ApiKey: ${LLM_API_KEY:-}
+      # The High tier (the council's synthesis) can run against its own endpoint and key via
+      # LLM_HIGH_ENDPOINT/LLM_HIGH_API_KEY; unset, it falls back to the shared Balanced ones.
+      # Falls back to the Balanced model when LLM_HIGH_MODEL_ID is unset.
+      LLM__High__Endpoint: ${LLM_HIGH_ENDPOINT:-${LLM_ENDPOINT:-}}
+      LLM__High__ApiKey: ${LLM_HIGH_API_KEY:-${LLM_API_KEY:-}}
       LLM__High__ModelId: ${LLM_HIGH_MODEL_ID:-${LLM_MODEL_ID:-anthropic/claude-haiku-5.5}}
+      LLM__Balanced__WorkspaceId: ${LLM_WORKSPACE_ID:-}
+      LLM__High__WorkspaceId: ${LLM_HIGH_WORKSPACE_ID:-${LLM_WORKSPACE_ID:-}}
       Agent__Timezone: ${AGENT_TIMEZONE:-America/Chicago}
 
   research-agent:

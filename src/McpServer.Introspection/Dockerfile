@@ -22,6 +22,8 @@ COPY src/McpServer.Introspection/McpServer.Introspection.csproj src/McpServer.In
 COPY src/RockBot.Host.Abstractions/RockBot.Host.Abstractions.csproj src/RockBot.Host.Abstractions/
 COPY src/RockBot.Messaging.Abstractions/RockBot.Messaging.Abstractions.csproj src/RockBot.Messaging.Abstractions/
 COPY src/RockBot.UserProxy.Abstractions/RockBot.UserProxy.Abstractions.csproj src/RockBot.UserProxy.Abstractions/
+COPY src/RockBot.Tools.Abstractions/RockBot.Tools.Abstractions.csproj src/RockBot.Tools.Abstractions/
+COPY src/RockBot.Llm.Abstractions/RockBot.Llm.Abstractions.csproj src/RockBot.Llm.Abstractions/
 
 RUN dotnet restore src/McpServer.Introspection/McpServer.Introspection.csproj
 
@@ -29,6 +31,8 @@ COPY src/McpServer.Introspection/ src/McpServer.Introspection/
 COPY src/RockBot.Host.Abstractions/ src/RockBot.Host.Abstractions/
 COPY src/RockBot.Messaging.Abstractions/ src/RockBot.Messaging.Abstractions/
 COPY src/RockBot.UserProxy.Abstractions/ src/RockBot.UserProxy.Abstractions/
+COPY src/RockBot.Tools.Abstractions/ src/RockBot.Tools.Abstractions/
+COPY src/RockBot.Llm.Abstractions/ src/RockBot.Llm.Abstractions/
 
 WORKDIR /src/src/McpServer.Introspection
 RUN dotnet build McpServer.Introspection.csproj -c $BUILD_CONFIGURATION -o /app/build --no-restore

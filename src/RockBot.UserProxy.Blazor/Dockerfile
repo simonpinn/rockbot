@@ -22,6 +22,8 @@ COPY src/RockBot.UserProxy.Abstractions/RockBot.UserProxy.Abstractions.csproj sr
 COPY src/RockBot.UserProxy.WorkIqAuth/RockBot.UserProxy.WorkIqAuth.csproj src/RockBot.UserProxy.WorkIqAuth/
 COPY src/RockBot.Messaging.RabbitMQ/RockBot.Messaging.RabbitMQ.csproj src/RockBot.Messaging.RabbitMQ/
 COPY src/RockBot.Messaging.Abstractions/RockBot.Messaging.Abstractions.csproj src/RockBot.Messaging.Abstractions/
+COPY src/RockBot.Tools.Abstractions/RockBot.Tools.Abstractions.csproj src/RockBot.Tools.Abstractions/
+COPY src/RockBot.Llm.Abstractions/RockBot.Llm.Abstractions.csproj src/RockBot.Llm.Abstractions/
 
 RUN dotnet restore src/RockBot.UserProxy.Blazor/RockBot.UserProxy.Blazor.csproj
 

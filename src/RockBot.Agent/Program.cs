@@ -206,6 +206,17 @@ IChatClient BuildOpenAIClient(LlmTierConfig config, bool sdkRetries = true)
         Console.WriteLine("    Anthropic prompt caching: enabled (cache_control breakpoints)");
     }
 
+    // A personal Anthropic API key (as opposed to one pinned to a workspace) is rejected
+    // without this header on every request. Gated to Anthropic's own endpoint and only sent
+    // when configured, so a workspace-scoped key — which needs nothing extra — sees a
+    // byte-identical request to before this setting existed.
+    if (AnthropicWorkspacePolicy.IsAnthropicEndpoint(config.Endpoint) &&
+        !string.IsNullOrWhiteSpace(config.WorkspaceId))
+    {
+        clientOptions.AddPolicy(new AnthropicWorkspacePolicy(config.WorkspaceId), PipelinePosition.PerCall);
+        Console.WriteLine($"    Anthropic workspace: {config.WorkspaceId}");
+    }
+
     return new OpenAIClient(new ApiKeyCredential(config.ApiKey!), clientOptions)
         .GetChatClient(config.ModelId!).AsIChatClient();
 }
