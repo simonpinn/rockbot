@@ -41,3 +41,6 @@ kubectl
 
 # MCP measurement harness output (tools/RockBot.McpMeasure)
 measure-results/
+
+# Superpowers subagent-driven-development workspaces (ledgers, briefs, review packages)
+.superpowers/
