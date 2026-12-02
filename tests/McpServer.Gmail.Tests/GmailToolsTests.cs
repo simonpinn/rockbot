@@ -49,7 +49,7 @@ public sealed class GmailToolsTests : GmailServerTestBase
     {
         var tools = await (await ClientAsync()).ListToolsAsync();
 
-        string[] reads = ["list_accounts", "search_messages", "list_messages", "get_message", "get_thread", "list_labels", "get_attachment"];
+        string[] reads = ["list_accounts", "search_messages", "list_messages", "get_message", "get_thread", "list_labels", "get_attachment", "list_calendars"];
         string[] writes = ["create_draft", "update_draft"];
         CollectionAssert.AreEquivalent(reads.Concat(writes).ToArray(), tools.Select(t => t.Name).ToArray());
         foreach (var tool in tools)
@@ -111,6 +111,17 @@ public sealed class GmailToolsTests : GmailServerTestBase
         StringAssert.Contains(error, "Testing mode");
         StringAssert.Contains(error, "deploy/gmail/setup.sh --account work");
         Assert.IsFalse(error.Contains("refresh-work"));
+    }
+
+    [TestMethod]
+    public async Task InsufficientScope_ExplainsHowToReconsent()
+    {
+        Google.Respond = _ => FakeGoogle.Json("""{"error":{"message":"Insufficient Permission"}}""", HttpStatusCode.Forbidden);
+
+        var error = await CallErrorAsync("list_labels", new() { ["account"] = "work" });
+
+        StringAssert.Contains(error, "Insufficient Permission");
+        StringAssert.Contains(error, "deploy/gmail/setup.sh --account work --reconsent");
     }
 
     [TestMethod]

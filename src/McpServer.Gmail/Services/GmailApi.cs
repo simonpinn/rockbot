@@ -60,6 +60,8 @@ public sealed class GmailApi(HttpClient http, GoogleTokens tokens, IOptions<Gmai
 
         var hint = status switch
         {
+            HttpStatusCode.Forbidden when detail.Contains("insufficient", StringComparison.OrdinalIgnoreCase) =>
+                $" This account hasn't granted the needed permission yet; run deploy/gmail/setup.sh --account {account} --reconsent.",
             HttpStatusCode.Forbidden => " The account didn't grant the needed permission, or its Workspace admin blocks the app; see deploy/gmail/README.md.",
             HttpStatusCode.NotFound => " The message, thread, draft or attachment was not found.",
             HttpStatusCode.TooManyRequests => " Gmail is rate-limiting this account; try again shortly.",

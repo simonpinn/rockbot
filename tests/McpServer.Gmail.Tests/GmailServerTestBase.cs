@@ -43,6 +43,7 @@ public abstract class GmailServerTestBase
             {
                 services.AddHttpClient<GoogleTokens>().ConfigurePrimaryHttpMessageHandler(() => Google);
                 services.AddHttpClient<GmailApi>().ConfigurePrimaryHttpMessageHandler(() => Google);
+                services.AddHttpClient<CalendarApi>().ConfigurePrimaryHttpMessageHandler(() => Google);
             });
         });
 
@@ -101,6 +102,8 @@ public sealed class FakeGoogle : HttpMessageHandler
     public List<Request> Requests { get; } = [];
 
     public IEnumerable<Request> Gmail => Requests.Where(r => r.Path.StartsWith("/gmail/"));
+
+    public IEnumerable<Request> Calendar => Requests.Where(r => r.Path.StartsWith("/calendar/"));
 
     public IEnumerable<Request> TokenCalls => Requests.Where(r => r.Path == "/token");
 

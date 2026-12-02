@@ -27,10 +27,19 @@ builder.Services.AddHttpClient<GmailApi>(c =>
 });
 builder.Services.AddSingleton<GmailClient>();
 
+builder.Services.AddSingleton<GmailTimeZone>();
+builder.Services.AddHttpClient<CalendarApi>(c =>
+{
+    c.BaseAddress = new Uri("https://www.googleapis.com/calendar/v3/");
+    c.Timeout = TimeSpan.FromSeconds(60);
+});
+builder.Services.AddSingleton<CalendarClient>();
+
 builder.Services.AddHealthChecks();
 builder.Services.AddMcpServer()
     .WithHttpTransport()
     .WithTools<GmailTools>()
+    .WithTools<CalendarTools>()
     .WithStrictArguments();
 
 var app = builder.Build();
