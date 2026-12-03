@@ -1,14 +1,19 @@
 # Gmail MCP server (docker compose)
 
 Runs `gmail-mcp` (`src/McpServer.Gmail`), which gives RockBot one or more Gmail accounts
-(personal `@gmail.com` and Google Workspace alike). It can read, search and **draft**, but never send:
+(personal `@gmail.com` and Google Workspace alike). It can read, search and **draft** mail, but
+never send, and it can read the same accounts' **Calendar**, read-only:
 
 | Read | Write |
 |---|---|
 | `list_accounts`, `search_messages` (Gmail search syntax), `list_messages`, `get_message`, `get_thread`, `list_labels`, `get_attachment` | `create_draft` (new, reply or reply-all, threaded correctly), `update_draft` |
 
-There are no send, delete, trash or label tools. Drafts wait in Gmail's **Drafts** folder for you
-to review and send.
+| Calendar (read-only) |
+|---|
+| `list_calendars`, `list_events`, `get_event` |
+
+There are no send, delete, trash or label tools, and no Calendar tool that creates, updates or
+deletes anything. Drafts wait in Gmail's **Drafts** folder for you to review and send.
 
 > **Drafts-only is enforced by this server, not by Google.** Gmail has no permission for
 > "drafts but not send": `gmail.compose`, which drafts need, also allows sending. The token in
@@ -24,14 +29,16 @@ Use a Google account you control, such as your personal one. The client works fo
 that consents to it.
 
 1. Open <https://console.cloud.google.com/> and create a project, e.g. **RockBot**.
-2. **APIs & Services > Library**: find **Gmail API** and click **Enable**.
+2. **APIs & Services > Library**: find **Gmail API** and click **Enable**; do the same for
+   **Google Calendar API**.
 3. **Google Auth Platform**, also listed as **OAuth consent screen**:
    - **Branding**: app name *RockBot*, your email as the support and developer contact.
    - **Audience**: choose **External**, then **Publish app** so the status is **In production**.
      Don't leave it in *Testing*: Google expires Testing refresh tokens after 7 days, and RockBot
      would lose access every week. You don't need to submit it for verification; for your own
      use, Google just shows an "unverified app" warning when you consent.
-   - **Data access**: optional. Add `.../auth/gmail.readonly` and `.../auth/gmail.compose`.
+   - **Data access**: optional. Add `.../auth/gmail.readonly`, `.../auth/gmail.compose` and
+     `.../auth/calendar.readonly`.
 4. **Clients > Create client**: type **Desktop app**, name *RockBot*. Copy the **Client ID**
    and **Client secret**.
 
@@ -47,7 +54,7 @@ deploy/gmail/setup.sh --account work --email you@client.example
 The first run asks for the client ID and secret. Each run then:
 - opens Google's consent page; if the browser doesn't open, the link is printed;
 - warns "Google hasn't verified this app". Click **Advanced > Go to RockBot (unsafe)**: it's your
-  own client. Tick **both** Gmail permissions;
+  own client. Tick **every** permission (Gmail and Calendar);
 - catches Google's answer on `127.0.0.1`, checks the account with `users/me/profile`, and
   stores everything in `deploy/docker-compose/.env`;
 - writes `gmail.env`, starts `gmail-mcp`, and registers `gmail` with the agent.
@@ -58,6 +65,9 @@ The first run asks for the client ID and secret. Each run then:
 | `--email ADDRESS` | Pre-selects the account on Google's page and refuses a different one |
 | `--reconsent` | Sign in again, e.g. after revoking access |
 | `--render-only` | Regenerate `gmail.env` from `.env` and restart `gmail-mcp` |
+
+Upgrading from a mail-only deployment? Existing accounts' stored tokens don't cover Calendar.
+Run `setup.sh --account NAME --reconsent` once per account to pick up the new scope.
 
 These `.env` keys need to go into chezmoi, or whatever manages your `.env`:
 - `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET` and `GMAIL_ACCOUNTS`;
@@ -79,7 +89,7 @@ process"**, `admin_policy_enforced` or `access_denied`, the admin has to trust t
 - the **Client ID** from step 1.4;
 - the request: *Admin console > Security > Access and data control > API controls > Manage
   third-party app access > Add app > OAuth App Name Or Client ID*. Paste the ID and set access to
-  **Trusted** (or **Limited** with Gmail allowed).
+  **Trusted** (or **Limited** with Gmail and Calendar allowed).
 
 The personal account isn't affected by this. If the admin says no, RockBot can't use that
 account through this server.

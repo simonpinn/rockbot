@@ -16,7 +16,7 @@ set -euo pipefail
 # shellcheck source=../lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 GMAIL_ENV="$COMPOSE_DIR/gmail.env"
-SCOPES="https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
+SCOPES="https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/calendar.readonly"
 
 account=""
 email=""
@@ -149,8 +149,8 @@ while not done and time.time() < deadline: server.handle_request()
     die "Google returned an error: $err"
   fi
   granted="$(jq -r '.scope // ""' "$work/answer.json")"
-  [[ "$granted" == *gmail.readonly* && "$granted" == *gmail.compose* ]] \
-    || die "both Gmail permissions are needed, but Google granted only: ${granted:-none}. Re-run and tick both boxes."
+  [[ "$granted" == *gmail.readonly* && "$granted" == *gmail.compose* && "$granted" == *calendar.readonly* ]] \
+    || die "all three permissions are needed, but Google granted only: ${granted:-none}. Re-run and tick every box."
 
   # Exchange the code. Secrets go through files, not argv.
   jq -rn --arg code "$(jq -r .code "$work/answer.json")" --arg id "$client_id" --arg secret "$client_secret" \
