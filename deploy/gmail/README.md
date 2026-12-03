@@ -66,8 +66,10 @@ The first run asks for the client ID and secret. Each run then:
 | `--reconsent` | Sign in again, e.g. after revoking access |
 | `--render-only` | Regenerate `gmail.env` from `.env` and restart `gmail-mcp` |
 
-Upgrading from a mail-only deployment? Existing accounts' stored tokens don't cover Calendar.
-Run `setup.sh --account NAME --reconsent` once per account to pick up the new scope.
+Upgrading from a mail-only deployment? Existing accounts' stored tokens don't cover Calendar, and
+your Cloud project likely only has the Gmail API enabled. First enable **Google Calendar API**
+(step 1.2), then run `setup.sh --account NAME --reconsent` once per account to pick up the new
+scope.
 
 These `.env` keys need to go into chezmoi, or whatever manages your `.env`:
 - `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET` and `GMAIL_ACCOUNTS`;

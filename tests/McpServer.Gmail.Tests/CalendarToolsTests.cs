@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 
 namespace McpServer.Gmail.Tests;
 
@@ -36,6 +37,20 @@ public sealed class CalendarToolsTests : GmailServerTestBase
     }
 
     [TestMethod]
+    public async Task ListCalendars_ApiNotEnabled_HintsAtEnablingCalendarApi()
+    {
+        Google.Respond = _ => FakeGoogle.Json(
+            """{"error":{"message":"Google Calendar API has not been used in project 123456 before or it is disabled"}}""",
+            HttpStatusCode.Forbidden);
+
+        var error = await CallErrorAsync("list_calendars", new() { ["account"] = "work" });
+
+        StringAssert.Contains(error, "has not been used");
+        StringAssert.Contains(error, "enable");
+        StringAssert.Contains(error, "Calendar API");
+    }
+
+    [TestMethod]
     public async Task ListEvents_ExpandsRecurrenceAndFiltersCancelledAndDeclined()
     {
         Google.Respond = _ => FakeGoogle.Json("""
@@ -66,6 +81,28 @@ public sealed class CalendarToolsTests : GmailServerTestBase
         StringAssert.Contains(query, "singleEvents=true");
         StringAssert.Contains(query, "orderBy=startTime");
         StringAssert.Contains(query, "timeMin=2026-12-01T00:00:00+11:00");
+    }
+
+    [TestMethod]
+    public async Task ListEvents_DefaultsToTodayThroughSevenDaysInConfiguredZone()
+    {
+        Google.Respond = _ => FakeGoogle.Json("""{"items":[]}""");
+
+        await CallOkAsync("list_events", new() { ["account"] = "personal" });
+
+        var query = Google.Calendar.Single().Query;
+        StringAssert.Contains(query, "timeMin=2026-12-01T00:00:00+11:00");
+        StringAssert.Contains(query, "timeMax=2026-12-08T00:00:00+11:00");
+    }
+
+    [TestMethod]
+    public async Task ListEvents_TimeMinWithUtcOffset_ConvertsToConfiguredZone()
+    {
+        Google.Respond = _ => FakeGoogle.Json("""{"items":[]}""");
+
+        await CallOkAsync("list_events", new() { ["account"] = "personal", ["time_min"] = "2026-12-01T00:00:00Z", ["time_max"] = "2026-12-02T00:00" });
+
+        StringAssert.Contains(Google.Calendar.Single().Query, "timeMin=2026-12-01T11:00:00+11:00");
     }
 
     [TestMethod]
@@ -122,6 +159,21 @@ public sealed class CalendarToolsTests : GmailServerTestBase
 
         Assert.AreEqual("2026-12-25", e.GetProperty("start").GetProperty("date").GetString());
         Assert.IsFalse(e.GetProperty("start").TryGetProperty("dateTime", out _));
+    }
+
+    [TestMethod]
+    public async Task GetEvent_CancelledRecurringInstance_ReturnsWithoutCrashing()
+    {
+        Google.Respond = _ => FakeGoogle.Json("""
+            {"id":"e3_20261201T090000Z","status":"cancelled","recurringEventId":"e3",
+             "originalStartTime":{"dateTime":"2026-12-01T09:00:00+11:00","timeZone":"Australia/Sydney"}}
+            """);
+
+        var e = await CallOkAsync("get_event", new() { ["account"] = "personal", ["event_id"] = "e3_20261201T090000Z" });
+
+        Assert.AreEqual("cancelled", e.GetProperty("status").GetString());
+        Assert.AreEqual(JsonValueKind.Null, e.GetProperty("start").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, e.GetProperty("end").ValueKind);
     }
 
     [TestMethod]

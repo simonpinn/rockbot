@@ -48,6 +48,9 @@ public sealed class CalendarApi(HttpClient http, GoogleTokens tokens, GmailApi g
         {
             HttpStatusCode.Forbidden when detail.Contains("insufficient", StringComparison.OrdinalIgnoreCase) =>
                 $" This account hasn't granted Calendar access yet; run deploy/gmail/setup.sh --account {account} --reconsent.",
+            HttpStatusCode.Forbidden when detail.Contains("has not been used", StringComparison.OrdinalIgnoreCase)
+                || detail.Contains("it is disabled", StringComparison.OrdinalIgnoreCase) =>
+                " The Cloud project behind this client hasn't enabled the Calendar API; enable it in the Cloud console (see deploy/gmail/README.md step 1.2).",
             HttpStatusCode.Forbidden => " The account didn't grant the needed permission, or its Workspace admin blocks the app; see deploy/gmail/README.md.",
             HttpStatusCode.NotFound => " The calendar or event was not found.",
             HttpStatusCode.TooManyRequests => " Google is rate-limiting this account; try again shortly.",

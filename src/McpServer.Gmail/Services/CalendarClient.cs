@@ -61,8 +61,8 @@ public sealed class CalendarClient(CalendarApi api, GmailTimeZone zone)
             Summary: Str(e, "summary"),
             Description: Str(e, "description"),
             Location: Str(e, "location"),
-            Start: e.GetProperty("start").Clone(),
-            End: e.GetProperty("end").Clone(),
+            Start: Time(e, "start"),
+            End: Time(e, "end"),
             Status: Str(e, "status") ?? "confirmed",
             Organizer: e.TryGetProperty("organizer", out var o) ? FormatOrganizer(o) : null,
             Attendees: e.TryGetProperty("attendees", out var at) && at.ValueKind == JsonValueKind.Array
@@ -129,4 +129,11 @@ public sealed class CalendarClient(CalendarApi api, GmailTimeZone zone)
 
     private static string? Str(JsonElement e, string property) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    /// <summary>A cancelled recurring instance fetched by id may carry only id/status/recurringEventId/originalStartTime
+    /// — no top-level start/end. Null stands in rather than throwing.</summary>
+    private static JsonElement Time(JsonElement e, string property) =>
+        e.TryGetProperty(property, out var v) ? v.Clone() : NullElement;
+
+    private static readonly JsonElement NullElement = JsonDocument.Parse("null").RootElement.Clone();
 }
