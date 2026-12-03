@@ -22,6 +22,8 @@ public abstract class GmailServerTestBase
 
     protected FakeGoogle Google { get; } = new();
 
+    protected FakeClock Clock { get; } = new(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero));
+
     protected async Task<McpClient> ClientAsync()
     {
         if (_client is not null)
@@ -44,6 +46,7 @@ public abstract class GmailServerTestBase
                 services.AddHttpClient<GoogleTokens>().ConfigurePrimaryHttpMessageHandler(() => Google);
                 services.AddHttpClient<GmailApi>().ConfigurePrimaryHttpMessageHandler(() => Google);
                 services.AddHttpClient<CalendarApi>().ConfigurePrimaryHttpMessageHandler(() => Google);
+                services.AddSingleton<TimeProvider>(Clock);
             });
         });
 
@@ -87,6 +90,14 @@ public abstract class GmailServerTestBase
     protected static string B64Url(string text) => B64Url(Encoding.UTF8.GetBytes(text));
 
     protected static string B64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+}
+
+/// <summary>A settable clock, fixed by default at 2026-12-01T00:00:00Z so tests can pin "now"-relative behavior.</summary>
+public sealed class FakeClock(DateTimeOffset now) : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = now;
+
+    public override DateTimeOffset GetUtcNow() => Now;
 }
 
 /// <summary>
