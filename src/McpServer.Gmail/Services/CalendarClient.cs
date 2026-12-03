@@ -1,8 +1,15 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace McpServer.Gmail.Services;
 
 public sealed record CalendarInfo(string Id, string? Summary, string? TimeZone, bool Primary, string? AccessRole);
+
+public sealed record EventSummary(
+    string Id, string? Summary, JsonElement Start, JsonElement End, string? Location,
+    string Status, int AttendeeCount, string? Organizer, string? HtmlLink);
+
+public sealed record EventPage(IReadOnlyList<EventSummary> Events, string? NextPageToken);
 
 /// <summary>Read-only Google Calendar access for the same accounts <see cref="GmailClient"/> reads mail for.</summary>
 public sealed class CalendarClient(CalendarApi api, GmailTimeZone zone)
@@ -15,12 +22,66 @@ public sealed class CalendarClient(CalendarApi api, GmailTimeZone zone)
             : [];
     }
 
+    public async Task<EventPage> ListEventsAsync(
+        string account, string calendarId, DateTime timeMin, DateTime timeMax, string? query, int top, string? pageToken, CancellationToken ct)
+    {
+        var parameters = new List<(string Key, string Value)>
+        {
+            ("timeMin", Instant(timeMin)), ("timeMax", Instant(timeMax)),
+            ("singleEvents", "true"), ("orderBy", "startTime"),
+            ("maxResults", top.ToString(CultureInfo.InvariantCulture))
+        };
+        if (!string.IsNullOrEmpty(query))
+            parameters.Add(("q", query));
+        if (pageToken is not null)
+            parameters.Add(("pageToken", pageToken));
+
+        var path = $"calendars/{Uri.EscapeDataString(calendarId)}/events?" +
+                    string.Join("&", parameters.Select(p => $"{p.Key}={Uri.EscapeDataString(p.Value)}"));
+        using var doc = await api.GetAsync(account, path, ct);
+        var events = doc.RootElement.TryGetProperty("items", out var items)
+            ? items.EnumerateArray().Where(Keep).Select(ToSummary).ToList()
+            : [];
+        return new EventPage(events, Str(doc.RootElement, "nextPageToken"));
+    }
+
+    /// <summary>Keep an event unless it's cancelled, or the account declined it as an attendee.</summary>
+    private static bool Keep(JsonElement e) => Str(e, "status") != "cancelled" && !IsDeclinedBySelf(e);
+
+    private static bool IsDeclinedBySelf(JsonElement e) =>
+        e.TryGetProperty("attendees", out var attendees) && attendees.ValueKind == JsonValueKind.Array &&
+        attendees.EnumerateArray().Any(a =>
+            a.TryGetProperty("self", out var self) && self.ValueKind == JsonValueKind.True && Str(a, "responseStatus") == "declined");
+
+    private static EventSummary ToSummary(JsonElement e) => new(
+        Id: e.GetProperty("id").GetString()!,
+        Summary: Str(e, "summary"),
+        Start: e.GetProperty("start").Clone(),
+        End: e.GetProperty("end").Clone(),
+        Location: Str(e, "location"),
+        Status: Str(e, "status") ?? "confirmed",
+        AttendeeCount: e.TryGetProperty("attendees", out var at) && at.ValueKind == JsonValueKind.Array ? at.GetArrayLength() : 0,
+        Organizer: e.TryGetProperty("organizer", out var o) ? FormatOrganizer(o) : null,
+        HtmlLink: Str(e, "htmlLink"));
+
+    private static string? FormatOrganizer(JsonElement o)
+    {
+        var email = Str(o, "email");
+        var name = Str(o, "displayName");
+        return email is null ? name : name is null || name == email ? email : $"{name} <{email}>";
+    }
+
     private static CalendarInfo ToCalendarInfo(JsonElement c) => new(
         Id: c.GetProperty("id").GetString()!,
         Summary: Str(c, "summary"),
         TimeZone: Str(c, "timeZone"),
         Primary: c.TryGetProperty("primary", out var p) && p.ValueKind == JsonValueKind.True,
         AccessRole: Str(c, "accessRole"));
+
+    /// <summary>A wall-clock local time in the configured zone, as an RFC3339 instant.</summary>
+    private string Instant(DateTime local) =>
+        new DateTimeOffset(DateTime.SpecifyKind(local, DateTimeKind.Unspecified), zone.Info.GetUtcOffset(local))
+            .ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
 
     private static string? Str(JsonElement e, string property) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
