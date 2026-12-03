@@ -53,6 +53,22 @@ public sealed partial class CalendarTools(CalendarClient client, GmailTimeZone z
         return client.ListEventsAsync(account, calendar_id, from, to, query, top, page_token, cancellationToken);
     });
 
+    [McpServerTool(Name = "get_event", ReadOnly = true)]
+    [Description("Gets one event's full detail, including attendees and their responses. " +
+                 "Returns JSON { id, summary, description, location, start, end, status, organizer, attendees: [{ email, responseStatus }], htmlLink, conferenceLink }." + UntrustedNote)]
+    public Task<string> GetEventAsync(
+        [Description(AccountHelp)] string account,
+        [Description("Event id, from list_events.")] string event_id,
+        [Description(CalendarIdHelp)] string calendar_id = "primary",
+        CancellationToken cancellationToken = default) => Run(() =>
+    {
+        if (!EventIdPattern().IsMatch(event_id))
+            throw new McpException("invalid event_id");
+        if (!CalendarIdPattern().IsMatch(calendar_id))
+            throw new McpException("invalid calendar_id");
+        return client.GetEventAsync(account, calendar_id, event_id, cancellationToken);
+    });
+
     private static void RequireTop(int top)
     {
         if (top < 1 || top > MaxTop)
@@ -90,6 +106,9 @@ public sealed partial class CalendarTools(CalendarClient client, GmailTimeZone z
 
     [GeneratedRegex("^[A-Za-z0-9_-]{1,200}$")]
     private static partial Regex TokenPattern();
+
+    [GeneratedRegex("^[A-Za-z0-9_-]{1,1024}$")]
+    private static partial Regex EventIdPattern();
 
     private static async Task<string> Run<T>(Func<Task<T>> action)
     {

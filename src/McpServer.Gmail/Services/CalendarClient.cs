@@ -11,6 +11,12 @@ public sealed record EventSummary(
 
 public sealed record EventPage(IReadOnlyList<EventSummary> Events, string? NextPageToken);
 
+public sealed record AttendeeInfo(string? Email, string? ResponseStatus);
+
+public sealed record EventDetail(
+    string Id, string? Summary, string? Description, string? Location, JsonElement Start, JsonElement End,
+    string Status, string? Organizer, IReadOnlyList<AttendeeInfo> Attendees, string? HtmlLink, string? ConferenceLink);
+
 /// <summary>Read-only Google Calendar access for the same accounts <see cref="GmailClient"/> reads mail for.</summary>
 public sealed class CalendarClient(CalendarApi api, GmailTimeZone zone)
 {
@@ -43,6 +49,44 @@ public sealed class CalendarClient(CalendarApi api, GmailTimeZone zone)
             ? items.EnumerateArray().Where(Keep).Select(ToSummary).ToList()
             : [];
         return new EventPage(events, Str(doc.RootElement, "nextPageToken"));
+    }
+
+    public async Task<EventDetail> GetEventAsync(string account, string calendarId, string eventId, CancellationToken ct)
+    {
+        var path = $"calendars/{Uri.EscapeDataString(calendarId)}/events/{Uri.EscapeDataString(eventId)}";
+        using var doc = await api.GetAsync(account, path, ct);
+        var e = doc.RootElement;
+        return new EventDetail(
+            Id: e.GetProperty("id").GetString()!,
+            Summary: Str(e, "summary"),
+            Description: Str(e, "description"),
+            Location: Str(e, "location"),
+            Start: e.GetProperty("start").Clone(),
+            End: e.GetProperty("end").Clone(),
+            Status: Str(e, "status") ?? "confirmed",
+            Organizer: e.TryGetProperty("organizer", out var o) ? FormatOrganizer(o) : null,
+            Attendees: e.TryGetProperty("attendees", out var at) && at.ValueKind == JsonValueKind.Array
+                ? at.EnumerateArray().Select(a => new AttendeeInfo(Str(a, "email"), Str(a, "responseStatus"))).ToList()
+                : [],
+            HtmlLink: Str(e, "htmlLink"),
+            ConferenceLink: ConferenceLink(e));
+    }
+
+    private static string? ConferenceLink(JsonElement e)
+    {
+        var hangout = Str(e, "hangoutLink");
+        if (hangout is not null)
+            return hangout;
+
+        if (!e.TryGetProperty("conferenceData", out var cd) || !cd.TryGetProperty("entryPoints", out var points) || points.ValueKind != JsonValueKind.Array)
+            return null;
+
+        foreach (var p in points.EnumerateArray())
+        {
+            if (Str(p, "entryPointType") == "video")
+                return Str(p, "uri");
+        }
+        return null;
     }
 
     /// <summary>Keep an event unless it's cancelled, or the account declined it as an attendee.</summary>

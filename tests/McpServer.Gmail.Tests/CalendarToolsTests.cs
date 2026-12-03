@@ -88,4 +88,47 @@ public sealed class CalendarToolsTests : GmailServerTestBase
         StringAssert.Contains(await CallErrorAsync("list_events", new() { ["account"] = "other" }), "configured accounts: personal, work");
         Assert.AreEqual(0, Google.Requests.Count);
     }
+
+    [TestMethod]
+    public async Task GetEvent_ReturnsFullDetailIncludingConferenceLink()
+    {
+        Google.Respond = _ => FakeGoogle.Json("""
+            {"id":"e1","summary":"Planning","description":"Agenda: budget","location":"Room 4","status":"confirmed",
+             "start":{"dateTime":"2026-12-01T09:00:00+11:00"},"end":{"dateTime":"2026-12-01T10:00:00+11:00"},
+             "organizer":{"email":"alice@example.com","displayName":"Alice"},
+             "attendees":[{"email":"simon@gmail.com","responseStatus":"accepted"},{"email":"bob@example.com","responseStatus":"needsAction"}],
+             "htmlLink":"https://calendar.google.com/e1","hangoutLink":"https://meet.google.com/abc-defg-hij"}
+            """);
+
+        var e = await CallOkAsync("get_event", new() { ["account"] = "personal", ["event_id"] = "e1" });
+
+        Assert.AreEqual("Agenda: budget", e.GetProperty("description").GetString());
+        Assert.AreEqual("Alice <alice@example.com>", e.GetProperty("organizer").GetString());
+        Assert.AreEqual("https://meet.google.com/abc-defg-hij", e.GetProperty("conferenceLink").GetString());
+        var attendees = e.GetProperty("attendees");
+        Assert.AreEqual("bob@example.com", attendees[1].GetProperty("email").GetString());
+        Assert.AreEqual("needsAction", attendees[1].GetProperty("responseStatus").GetString());
+        Assert.AreEqual("/calendar/v3/calendars/primary/events/e1", Google.Calendar.Single().Path);
+    }
+
+    [TestMethod]
+    public async Task GetEvent_AllDay_PassesThroughDateShape()
+    {
+        Google.Respond = _ => FakeGoogle.Json("""
+            {"id":"e2","summary":"Public holiday","status":"confirmed","start":{"date":"2026-12-25"},"end":{"date":"2026-12-26"}}
+            """);
+
+        var e = await CallOkAsync("get_event", new() { ["account"] = "personal", ["event_id"] = "e2" });
+
+        Assert.AreEqual("2026-12-25", e.GetProperty("start").GetProperty("date").GetString());
+        Assert.IsFalse(e.GetProperty("start").TryGetProperty("dateTime", out _));
+    }
+
+    [TestMethod]
+    [DataRow("event_id", "../x")]
+    public async Task GetEvent_BadId_IsErrorWithoutCallingGoogle(string arg, string value)
+    {
+        StringAssert.Contains(await CallErrorAsync("get_event", new() { ["account"] = "personal", [arg] = value }), "invalid");
+        Assert.AreEqual(0, Google.Requests.Count);
+    }
 }

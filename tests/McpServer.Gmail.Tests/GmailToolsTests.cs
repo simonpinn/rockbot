@@ -49,7 +49,7 @@ public sealed class GmailToolsTests : GmailServerTestBase
     {
         var tools = await (await ClientAsync()).ListToolsAsync();
 
-        string[] reads = ["list_accounts", "search_messages", "list_messages", "get_message", "get_thread", "list_labels", "get_attachment", "list_calendars", "list_events"];
+        string[] reads = ["list_accounts", "search_messages", "list_messages", "get_message", "get_thread", "list_labels", "get_attachment", "list_calendars", "list_events", "get_event"];
         string[] writes = ["create_draft", "update_draft"];
         CollectionAssert.AreEquivalent(reads.Concat(writes).ToArray(), tools.Select(t => t.Name).ToArray());
         foreach (var tool in tools)
